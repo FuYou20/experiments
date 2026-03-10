@@ -926,84 +926,73 @@ class QPMIL_VL(nn.Module):
 
         # 设定 K
         TARGET_K = 1000 
+       
+
         for i, x in enumerate(x_list):
-            x = x.squeeze()
+            # ================= [维度修复核心] =================
+            # 原始 x 可能是 [1, N, C] 或 [N, C]
+            
+            # 1. 安全降维：只去掉第0个维度（Batch维度）
+            if x.dim() == 3 and x.shape[0] == 1:
+                x = x.squeeze(0) # [N, C]
+            
+            # 2. 形状保护：如果 N=1，squeeze可能会把它变成 [C]，必须恢复成 [1, C]
+            if x.dim() == 1:
+                x = x.unsqueeze(0)
+                
+            # 3. 再次确认：必须是 [N, C]
+            if x.dim() != 2:
+                # 最后的防线：打印调试信息
+                print(f"Error Shape: {x.shape}") 
+                raise ValueError("x shape is weird!")
+            # ================================================
+
+            # 获取当前 Patch 数量 N
+            num_patches = x.shape[0]
+            
+            # 动态 K：如果 N < 10，就取 N
+            # current_k = len(x) * 0.05
+            # current_k = int(current_k)
+            current_k = min(TARGET_K, num_patches)
+            
+            # 归一化
             x_norm = x / x.norm(dim=-1, keepdim=True)
-            scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * x_norm @ prototype_features[i].t() # [N, match_size]
-            weighted_aggregation_matrix = torch.softmax(scaled_cos_sim_matrix, dim=0)
-            bag_feature = torch.mean(weighted_aggregation_matrix.t() @ x, dim=0, keepdim=True) # [1, C]
+            
+            # 计算相似度 [N, match_size]
+            # 这里必须保证结果是二维的
+            proto = prototype_features[i] # [match_size, C]
+            scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t())
+            
+            # 调试打印 (如果还报错，把这行注释打开，看看是不是变成了 [8])
+            # if scaled_cos_sim_matrix.dim() != 2:
+            #     print(f"Sim Matrix collapsed! Shape: {scaled_cos_sim_matrix.shape}")
+            
+
+            # Top-K Pooling
+            # 在 dim=0 (Patch维度) 上取 topk
+            topk_logits, topk_indices = torch.topk(scaled_cos_sim_matrix, k=current_k, dim=0)
+
+            # 取特征 [K, match_size, C]
+            topk_features = x[topk_indices] 
+            feat_seq = topk_features.permute(1, 0, 2)
+            feat_seq_enhanced = self.context_encoder(feat_seq)
+            topk_features_enhanced = feat_seq_enhanced.permute(1, 0, 2)
+            
+
+            # Softmax & 聚合
+            topk_weights = torch.softmax(topk_logits, dim=0) # [K, match_size]
+            # proto_specific_features = (topk_features * topk_weights.unsqueeze(-1)).sum(dim=0) # [match_size, C]
+            proto_specific_features = (topk_features_enhanced * topk_weights.unsqueeze(-1)).sum(dim=0)
+
+            # 全局平均
+            bag_feature = torch.mean(proto_specific_features, dim=0, keepdim=True) # [1, C]
+
             bag_feature_list.append(bag_feature)
         bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
         bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
         bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
 
         return bag_feature
-
-        # for i, x in enumerate(x_list):
-        #     # ================= [维度修复核心] =================
-        #     # 原始 x 可能是 [1, N, C] 或 [N, C]
-            
-        #     # 1. 安全降维：只去掉第0个维度（Batch维度）
-        #     if x.dim() == 3 and x.shape[0] == 1:
-        #         x = x.squeeze(0) # [N, C]
-            
-        #     # 2. 形状保护：如果 N=1，squeeze可能会把它变成 [C]，必须恢复成 [1, C]
-        #     if x.dim() == 1:
-        #         x = x.unsqueeze(0)
-                
-        #     # 3. 再次确认：必须是 [N, C]
-        #     if x.dim() != 2:
-        #         # 最后的防线：打印调试信息
-        #         print(f"Error Shape: {x.shape}") 
-        #         raise ValueError("x shape is weird!")
-        #     # ================================================
-
-        #     # 获取当前 Patch 数量 N
-        #     num_patches = x.shape[0]
-            
-        #     # 动态 K：如果 N < 10，就取 N
-        #     # current_k = len(x) * 0.05
-        #     # current_k = int(current_k)
-        #     current_k = min(TARGET_K, num_patches)
-            
-        #     # 归一化
-        #     x_norm = x / x.norm(dim=-1, keepdim=True)
-            
-        #     # 计算相似度 [N, match_size]
-        #     # 这里必须保证结果是二维的
-        #     proto = prototype_features[i] # [match_size, C]
-        #     scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t())
-            
-        #     # 调试打印 (如果还报错，把这行注释打开，看看是不是变成了 [8])
-        #     # if scaled_cos_sim_matrix.dim() != 2:
-        #     #     print(f"Sim Matrix collapsed! Shape: {scaled_cos_sim_matrix.shape}")
-            
-
-        #     # Top-K Pooling
-        #     # 在 dim=0 (Patch维度) 上取 topk
-        #     topk_logits, topk_indices = torch.topk(scaled_cos_sim_matrix, k=current_k, dim=0)
-
-        #     # 取特征 [K, match_size, C]
-        #     topk_features = x[topk_indices] 
-        #     feat_seq = topk_features.permute(1, 0, 2)
-        #     feat_seq_enhanced = self.context_encoder(feat_seq)
-        #     topk_features_enhanced = feat_seq_enhanced.permute(1, 0, 2)
-            
-
-        #     # Softmax & 聚合
-        #     topk_weights = torch.softmax(topk_logits, dim=0) # [K, match_size]
-        #     # proto_specific_features = (topk_features * topk_weights.unsqueeze(-1)).sum(dim=0) # [match_size, C]
-        #     proto_specific_features = (topk_features_enhanced * topk_weights.unsqueeze(-1)).sum(dim=0)
-
-        #     # 全局平均
-        #     bag_feature = torch.mean(proto_specific_features, dim=0, keepdim=True) # [1, C]
-
-        #     bag_feature_list.append(bag_feature)
-        # bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
-        # bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
-        # bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
-
-        # return bag_feature
 
     def _compute_class_sim_loss(self, enhanced_class_feature): # class similarity loss
         features = enhanced_class_feature[0]
