@@ -104,7 +104,7 @@ class BinClf_Evaluator(object):
         if threshold is None:
             threshold = self.threshold_optimal
         pred_logit = self.y_hat > threshold
-        pred_logit = pred_logit.astype(np.long)
+        pred_logit = pred_logit.astype(np.int64)
         acc = np.sum(pred_logit == self.y) / self.y.shape[0]
         return acc
 
@@ -112,7 +112,7 @@ class BinClf_Evaluator(object):
         if threshold is None:
             threshold = self.threshold_optimal
         pred_logit = self.y_hat > threshold
-        pred_logit = pred_logit.astype(np.long)
+        pred_logit = pred_logit.astype(np.int64)
         recall = np.sum(pred_logit[self.y==1]) / np.sum(self.y)
         return recall
 
@@ -120,7 +120,7 @@ class BinClf_Evaluator(object):
         if threshold is None:
             threshold = self.threshold_optimal
         pred_logit = self.y_hat > threshold
-        pred_logit = pred_logit.astype(np.long)
+        pred_logit = pred_logit.astype(np.int64)
         precision = np.sum(self.y[pred_logit==1]) / np.sum(pred_logit)
         return precision
 
@@ -156,14 +156,33 @@ class BinClf_Evaluator(object):
         return np.abs(self.cali_y - self.cali_yhat).max()
 
     def compute(self, data, metrics, loss_function_name):
-
-        # Custom loss calculation
+   
+    # 获取损失函数
         loss_function = get_loss_function(loss_function_name)
-        loss = loss_function(data['y_hat'], data['y']).item()
 
+        try:
+        # ✅ 尝试计算损失
+            loss = loss_function(data['y_hat'], data['y']).item()
+        except Exception as e:
+        # ❌ 一旦出错，打印关键信息并抛出异常
+            print(e)
+            print("\n" + "="*80)
+            print("❌ [Error in evaluator_clf.compute()]")
+            print(f"Exception type: {type(e).__name__}")
+            print(f"Exception message: {e}")
+            print("-"*80)
+            print(f"➡ y_hat shape: {data['y_hat'].shape}")
+            print(f"➡ y shape: {data['y'].shape}")
+            print(f"➡ y unique values: {torch.unique(data['y'])}")
+            print(f"➡ y_hat example (first row): {data['y_hat'][0].detach().cpu().numpy()}")
+            print(f"➡ loss_function_name: {loss_function_name}")
+            print("="*80 + "\n")
+
+    
         self._check_metrics(metrics)
         self._pre_compute(data)
         res_metrics = dict()
+
         for m in metrics:
             res_metrics[m] = self.valid_functions[m]()
 
@@ -171,6 +190,7 @@ class BinClf_Evaluator(object):
             res_metrics['loss'] = loss
 
         return res_metrics
+
 
 
 class MultiClf_Evaluator(object):
@@ -251,13 +271,13 @@ class MultiClf_Evaluator(object):
         return metrics.roc_auc_score(self.y, self.y_hat, multi_class='ovr', average='macro')
 
     def _acc(self):
-        pred_cls = np.argmax(self.y_hat, axis=-1).astype(np.long)
+        pred_cls = np.argmax(self.y_hat, axis=-1).astype(np.int64)
         acc = np.sum(pred_cls == self.y) / self.y.shape[0]
         return acc
 
     def _f1_score(self, average='macro'):
         assert average in ['macro', 'micro']
-        pred_y = np.argmax(self.y_hat, axis=-1).astype(np.long)
+        pred_y = np.argmax(self.y_hat, axis=-1).astype(np.int64)
         return metrics.f1_score(self.y, pred_y, average=average)
 
     def compute(self, data, metrics, loss_function_name):

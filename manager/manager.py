@@ -53,18 +53,53 @@ class Manager(object):
 
         self.data_loader = get_data_loaders(cfg)
         self.sids = get_sids(self.data_loader)
+        # 1. 定义 Context Encoder (Transformer)
+        # 1. 定义 Context Encoder (Transformer)
+        self.context_encoder = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(
+                d_model=512, 
+                nhead=4, 
+                dim_feedforward=512, 
+                dropout=0.1, 
+                batch_first=True
+            ),
+            num_layers=1
+        ).to(self.device) # 别忘了 .to(device)
 
-        # Parameters to be trained: Prototype Pool (key, prompt)
+        # 2. (可选) 打印出来，就像你打印 key 和 prompt 一样，确认结构
+        print('[setup] Context Encoder initialized:\n{}'.format(self.context_encoder))
+
+        # 3. 配置优化器 (这是最关键的一步)
         if cfg['opt_name'] == 'adam':
+            # 初始化 key 和 prompt (保持你原有的代码)
             self.key = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, self.feature_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
             self.prompt = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, cfg['prompt_length'], self.embedding_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
-            print('[setup] Parameters to be trained:\nPrototype Pool\nkey:\n{}\nprompt:\n{}'.format(self.key, self.prompt))
+            
+            # 初始化 Tunable Vector (保持你原有的代码)
+            self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
+
+            # ==========================================
+            # [核心] 把所有东西塞进参数组列表
+            # ==========================================
+            param_groups = [
+                {'params': self.key},
+                {'params': self.prompt},
+                 {'params': self.tunable_v},
+                # # 对于 Context Encoder，必须调用 .parameters()
+                # {'params': self.context_encoder.parameters()} 
+            ]
+
+            self.optimizer = torch.optim.Adam(
+                param_groups, 
+                lr=cfg['adam_lr'], 
+                weight_decay=cfg['adam_weight_decay'],
+                eps=cfg['adam_eps']
+            )
+
+            print('[setup] Optimizer created. Including ContextEncoder params.')
+            
         else:
             raise NotImplementedError('Invalid optimizer')
-
-        # Parameters to be trained: Tunable Vector
-        self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
-        print('Tunable Vector\n{}'.format(self.tunable_v))
 
         self.train_key_frequency = get_init_key_frequency(cfg)
         self.val_key_frequency = get_init_key_frequency(cfg)
@@ -93,7 +128,7 @@ class Manager(object):
 
             # model
             set_tunable_v(self.tunable_v, self.cfg['task_num']) # Only the tunable vectors of the current dataset classes are trained.
-            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key, self.prompt, self.tunable_v, self.current_ensemble_classes, self.train_key_frequency)
+            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key, self.prompt, self.tunable_v, self.current_ensemble_classes, self.train_key_frequency,self.context_encoder)
             print('[setup] Model construction completed')
 
             # optimizer
@@ -436,12 +471,12 @@ class Manager(object):
             pass
         model.eval()
 
-        idx_collector, x_collector, y_collector = [], [], []
+        idx_collector, x_collector, y_collector,coords_collector= [], [], [], []
         all_idx, all_pred, all_gt, all_key_frequencies = [], [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int)
         i_batch = 0
         eval_every_batch = self.cfg['eval_every_batch']
 
-        for data_idx, data_x, data_y in loader: # [B, 1], [B, N, C], [B, 1]: B = 1
+        for data_idx, data_x, data_y,coords in loader: # [B, 1], [B, N, C], [B, 1]: B = 1
             i_batch += 1
 
             data_x = data_x.to(self.device)
@@ -449,11 +484,12 @@ class Manager(object):
             x_collector.append(data_x)
             y_collector.append(data_y)
             idx_collector.append(data_idx)
+            coords_collector.append(coords)
 
             # in a mini_batch
             if i_batch % eval_every_batch == 0:
                 # evaluate network
-                cur_pred, key_indices = model(x_collector, eval=True) # [MB, num_cls]
+                cur_pred, key_indices = model(x_collector, eval=True,coords=coords_collector) # [MB, num_cls]
                 all_pred.append(cur_pred.detach().cpu())
                 all_gt.append(torch.cat(y_collector, dim=0))
                 all_idx.append(torch.cat(idx_collector, dim=0))
@@ -465,7 +501,7 @@ class Manager(object):
                 all_key_frequencies += key_frequencies
 
                 # reset mini-batch
-                idx_collector, x_collector, y_collector = [], [], []
+                idx_collector, x_collector, y_collector,coords_collector = [], [], [], []
                 torch.cuda.set_device(self.cfg['cuda_id'])
                 torch.cuda.empty_cache()
 
@@ -494,13 +530,13 @@ class Manager(object):
     def _train_each_epoch(self):
         self.model.eval()
 
-        idx_collector, x_collector, y_collector = [], [], []
+        idx_collector, x_collector, y_collector,coords_collector = [], [], [], []
         all_pred, all_gt, all_key_frequencies, all_feature_dict = [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int), {'image': [], 'text': []}
         i_batch = 0
         train_loader = self.data_loader[self.current_dataset]['train']
         bp_every_batch = self.cfg['bp_every_batch']
 
-        for data_idx, data_x, data_y in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
+        for data_idx, data_x, data_y,coords in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
             i_batch += 1
 
             data_y += self.cfg['dataset_label_shift'][self.cfg['task_num'] - 1] # label shift
@@ -510,11 +546,12 @@ class Manager(object):
             x_collector.append(data_x)
             y_collector.append(data_y)
             idx_collector.append(data_idx)
+            coords_collector.append(coords)
 
             # in a mini-batch
             if i_batch % bp_every_batch == 0:
                 # update network
-                cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector) # [MB, num_cls]
+                cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector,coords_collector) # [MB, num_cls]
                 all_pred.append(cur_pred.detach().cpu())
                 all_gt.append(torch.cat(y_collector, dim=0).detach().cpu())
 
@@ -530,7 +567,7 @@ class Manager(object):
                 all_feature_dict['text'].append(feature_dict['text'].detach().cpu())
 
                 # reset mini-batch
-                idx_collector, x_collector, y_collector = [], [], []
+                idx_collector, x_collector, y_collector,coords_collector = [], [], [], []
                 torch.cuda.set_device(self.cfg['cuda_id'])
                 torch.cuda.empty_cache()
 
@@ -544,11 +581,11 @@ class Manager(object):
 
         return train_cltor
 
-    def _update_network(self, i_batch, xs, ys, idx_num):
+    def _update_network(self, i_batch, xs, ys, idx_num,coords):
         """
         Update network using one mini-batch data
         """
-        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs) # [MB, num_cls]
+        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,coords=coords) # [MB, num_cls]
 
         # zero gradients buffer
         self.optimizer.zero_grad()

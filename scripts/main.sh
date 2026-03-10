@@ -10,8 +10,8 @@ cd ..
 
 for SEED in 1 2 3 4 5 6 7 8 9 10
 do
-    python3 main.py \
-    -f ${CONFIG} \
-    -s ${SEED} \
-    -t "${CURRENT_TIME}"
+    python3 models/main.py \
+-f "${CONFIG}" \
+-s "${SEED}" \
+-t "${CURRENT_TIME}"
 done

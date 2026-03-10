@@ -1,9 +1,9 @@
 # training setting
-cuda_id: 0 # which gpu to use
+cuda_id: 7 # which gpu to use
 loss_function: cross_entropy # the loss function
 result_dir: results # directory to save results when train
 task_num: 0 # task num
-epochs: [12, 12, 12, 12] # the number of train epoch for each dataset
+epochs: [12] # the number of train epoch for each dataset
 bp_every_batch: 16 # mini-batch when train
 eval_every_batch: 1 # mini-batch when evaluate
 pooling: max # What pooling is used to get query vector [mean, max]
@@ -17,13 +17,14 @@ check_feature: True # if check the feature distribution of image and text
 
 
 # dataset
-dataset_names: [tcga_lung, tcga_brca, tcga_rcc, tcga_esca] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
-dataset_label_shift: [0, 2, 4, 6] # The initial labels of the two subtypes of each dataset are 0 and 1.
-dataset_subtype_num: [2, 2, 2, 2] # Number of subtypes in each dataset
-dataset_root_dir: /home/gjx/can_dataset # the root directory of dataset
+dataset_names: [tcga_lung] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
+dataset_label_shift: [0] # The initial labels of the two subtypes of each dataset are 0 and 1.
+dataset_subtype_num: [2] # Number of subtypes in each dataset
+dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset # the root directory of dataset
 path_split: /{}/datasplit/fold_{}.npz # the path of data split
 path_feat: /{}/feats-l1-s256_{}/pt_files # the dir path of feat
 path_table: /{}/table/{}_path_subtype_x10_processed.csv # the path of table
+path_coords: /data1/chengyinguo/experiments/handle_wsi/CLAM-master/FEATURES_DIRECTORY/lung/h5_files
 class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
 feat_format: pt # instance features format
 batch_size: 1 # Can only be 1.
@@ -40,11 +41,11 @@ beta: 0.5 # the weight of class similarity loss (set default value)
 max_norm: 1 # gradient norm (if None, no clipping)
 
 # CONCH
-conch_ckpt_path: /home/gjx/can_pretrained-model/conch/pytorch_model.bin # path of model weight
+conch_ckpt_path: /data1/chengyinguo/pre_models/CONCH/pytorch_model.bin  # path of model weight
 conch_path_feat: CONCH # to fill the path of feat
 
 # prototype pool (key, prompt) (***Validation set hyperparameter tuning***)
-pool_size: 20 # M: size of prototype pool
+pool_size: 5 # M: size of prototype pool
 prompt_length: 24 # L_P: length of each prompt
 match_size: 5 # N: size of matching keys
 
@@ -58,7 +59,7 @@ adam_weight_decay: 0.0005 # adam weight decay
 # lr_scheduler
 lrs_name: ReduceLROnPlateau # the name of lr scheduler
 lrs_factor: 0.5 # the factor of lr scheduler
-lrs_patience: [3, 3, 3, 3] # the patience of lr scheduler
+lrs_patience: [3] # the patience of lr scheduler
 lrs_threshold: 0.0001 # the threshold of lr scheduler
 lrs_warmup: 0 # the warm up of lr scheduler (note: Let the new task learn the right key)
 lrs_mode: min # the mode of lr scheduler
@@ -66,7 +67,7 @@ lrs_threshold_mode: rel # the threshold mode of lr scheduler
 lrs_verbose: True # the verbose of lr scheduler
 
 # early_stop
-es_patience: [5, 5, 5, 5] # Early stopping patience
+es_patience: [5] # Early stopping patience
 es_warmup: 0 # Early stopping warm up (note: Let the new task learn the right key)
 es_threshold: 0.0001 # Early stopping threshold
 es_verbose: True # Early stopping verbose

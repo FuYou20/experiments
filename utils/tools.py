@@ -125,6 +125,35 @@ def get_current_ensemble_classes(config, current_dataset):
 
     return current_ensemble_classes
 
+"""
+def get_current_ensemble_classes(config, current_dataset):
+    
+    
+    class_ensemble_path = config['class_ensemble_path']
+    with open(class_ensemble_path) as f:
+        prompts = json.load(f)['0']
+    classnames = prompts['classnames']
+    templates = prompts['templates']
+
+    current_ensemble_classes = {'ensemble_classes': [], 'count': []}
+    
+    for k, v in classnames.items():
+        # 避免重复增加大类
+        if k.split('_group_')[1] == '2':
+            print("运行到："+k)
+            break
+        for key, val in v.items():
+            current_ensemble_classes['count'].append(len(val) * len(templates))
+            for name in val:
+                current_ensemble_classes['ensemble_classes'].extend([template.replace('CLASSNAME', name) for template in templates])
+        
+        if k == current_dataset:
+            break
+    
+
+    return current_ensemble_classes
+"""
+
 
 def rename_keys(d, prefix_name, sep='/'):
     newd = dict()

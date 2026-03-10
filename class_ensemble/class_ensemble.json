@@ -30,6 +30,7 @@
                     "breast ILC"
                 ]
             },
+            
             "tcga_rcc": {
                 "CCRCC": [
                     "clear cell renal cell carcinoma",
@@ -42,8 +43,15 @@
                     "renal cell carcinoma, papillary type",
                     "renal cell carcinoma of the papillary type",
                     "papillary RCC"
-                ]
+                ],
+    "CHRCC": [
+        "chromophobe renal cell carcinoma",
+        "renal cell carcinoma, chromophobe type",
+        "renal cell carcinoma of the chromophobe type",
+        "chromophobe RCC"
+    ]
             },
+            
             "tcga_esca": {
                 "ESAD": [
                     "esophageal adenocarcinoma",

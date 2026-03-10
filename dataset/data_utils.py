@@ -7,7 +7,11 @@ from torch.utils.data.dataloader import default_collate
 import os.path as osp
 import h5py
 from torch import Tensor
-
+import torch.nn.functional as F
+import os
+import torch.nn.functional as F
+from fast_pytorch_kmeans import KMeans as PyTorchKMeans
+from sklearn.metrics import silhouette_score
 from .WSI import WSIClf
 
 
@@ -61,7 +65,7 @@ def get_data_loaders(cfg):
             raise NotImplementedError("Please specify a valid architecture.")
         path_table = cfg['path_table'].format(dataset_name, dataset_name.upper())
 
-        train_set = WSIClf(pids_train, path_feat, path_table, cfg['feat_format'])
+        train_set = WSIClf(pids_train, path_feat, path_table, cfg['feat_format'],cfg['path_coords'])
         print('sids_train: count:', len(train_set), 'value:', train_set.sids)
         train_loader = DataLoader(train_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
@@ -69,7 +73,7 @@ def get_data_loaders(cfg):
                                   )
         data_loader['train'] = train_loader
 
-        val_set = WSIClf(pids_val, path_feat, path_table, cfg['feat_format'])
+        val_set = WSIClf(pids_val, path_feat, path_table, cfg['feat_format'],cfg['path_coords'])
         print('sids_val: count:', len(val_set), 'value:', val_set.sids)
         val_loader = DataLoader(val_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
@@ -77,7 +81,7 @@ def get_data_loaders(cfg):
                                   )
         data_loader['val'] = val_loader
 
-        test_set = WSIClf(pids_test, path_feat, path_table, cfg['feat_format'])
+        test_set = WSIClf(pids_test, path_feat, path_table, cfg['feat_format'],cfg['path_coords'])
         print('sids_test: count:', len(test_set), 'value:', test_set.sids)
         test_loader = DataLoader(test_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
@@ -195,6 +199,79 @@ def retrieve_from_table_clf(patient_ids, table_path, ret=None, level='slide', sh
     return res
 
 
+
+def clustering_and_filter_topk(X, min_k=2, max_k=5, top_percent=0.01):
+    """
+    输入: X (pdata, 形状为 [N, Dim])
+    输出: 
+        X_topk: 仅包含每个簇前 top_percent 核心样本的特征 [M, Dim]
+        top_indices: 这些样本在原始 pdata 中的全局索引
+        best_k: 自动选择的最佳簇数
+    """
+   
+
+    # 1. 归一化 (确保聚类在单位球面上进行，对余弦相似度友好)
+    if X.dim() > 2: X = X.reshape(X.shape[0], -1)
+    X_normalized = F.normalize(X, p=2, dim=1)
+
+    # 2. 自动寻找最佳 K 值
+    
+    n_samples = X.shape[0]
+    X_subset = X_normalized[torch.randperm(n_samples)[:5000]] if n_samples > 5000 else X_normalized
+
+    best_k = min_k
+    best_score = -1
+    for k in range(min_k, max_k + 1):
+        kmeans_temp = PyTorchKMeans(n_clusters=k, mode='euclidean', verbose=0)
+        labels_temp = kmeans_temp.fit_predict(X_subset)
+        score = silhouette_score(X_subset.cpu().numpy(), labels_temp.cpu().numpy())
+        
+        if score > best_score:
+            best_score, best_k = score, k
+
+    
+
+    # 3. 执行全量聚类
+    kmeans = PyTorchKMeans(n_clusters=best_k, mode='euclidean', verbose=0)
+    labels = kmeans.fit_predict(X_normalized)
+    centroids = kmeans.centroids
+
+    # 4. 【核心提取逻辑】筛选每个簇的 Top-K 特征
+ 
+    
+    all_top_indices = {}
+    
+    for i in range(best_k):
+        # A. 找出属于当前簇的所有索引
+        mask = (labels == i)
+        cluster_indices = torch.nonzero(mask).squeeze()
+        if cluster_indices.numel() == 0: continue
+            
+        # B. 计算该簇内所有点到其质心的距离
+        cluster_feats = X_normalized[cluster_indices]
+        dists = torch.norm(cluster_feats - centroids[i], dim=1)
+        
+        # C. 排序并取前 Top-K 个
+        num_top = max(1, int(cluster_indices.numel() * top_percent))
+        _, sorted_rel_idx = torch.sort(dists)
+        top_global_idx = cluster_indices[sorted_rel_idx[:num_top]]
+        
+        all_top_indices['c_'+i] = top_global_idx
+
+    # 5. 合并索引并过滤原始特征
+    # 将所有簇的 top 索引合并为一个 Tensor
+    final_top_indices = torch.cat(all_top_indices)
+    
+    # 从原始 pdata (X) 中提取对应特征
+    X_topk = X[final_top_indices]
+    
+    print(f"✨ 处理完成: 原始 {X.shape[0]} -> 剩余 {X_topk.shape[0]}")
+    
+    return X_topk, final_top_indices, best_k
+
+# === 使用场景示例 ===
+# pdata = read_patch_data(pt_file, dtype='torch') # 你的读取函数
+# pdata_filtered, indices, k = gpu_clustering_and_filter_topk(pdata)
 def read_patch_data(path: str, dtype: str='torch', key='features'):
     r"""Read patch data from path.
 
@@ -215,7 +292,7 @@ def read_patch_data(path: str, dtype: str='torch', key='features'):
         pdata = np.load(path)
     else:
         raise ValueError(f'Not support {ext}')
-
+    
     if isinstance(pdata, np.ndarray) and dtype == 'torch':
         return torch.from_numpy(pdata)
     elif isinstance(pdata, Tensor) and dtype == 'numpy':

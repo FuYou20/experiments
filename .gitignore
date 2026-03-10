@@ -160,3 +160,38 @@ cython_debug/
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+# --- 添加到 .gitignore ---
+
+# 1. 忽略所有图片和可视化结果
+*.png
+*.jpg
+*.jpeg
+vis_heatmaps/
+t-sne/
+
+# 2. 忽略模型权重和检查结果 (防止仓库体积爆炸)
+*.pt
+*.pth
+*.bin
+results/
+models/results/
+
+# 3. 忽略临时调试脚本和笔记
+1.py
+*.ipynb
+uninstall.txt
+
+# 4. 忽略临时配置文件 (保留 main.yaml 作为模板，忽略 main1.yaml 等)
+configs/main[0-9]*.yaml
+configs/*_all.yaml
+
+# 5. 忽略数据集 (假设这些是原始数据)
+dataset/all/
+dataset/can_dataset/
+dataset/handle_data/
+dataset/data_spilit_group/
+dataset/text_prompt/
+
+# 6. Python 缓存
+__pycache__/
+*.pyc
