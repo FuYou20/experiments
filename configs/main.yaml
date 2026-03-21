@@ -1,5 +1,5 @@
 # training setting
-cuda_id: 7 # which gpu to use
+cuda_id: 5 # which gpu to use
 loss_function: cross_entropy # the loss function
 result_dir: results # directory to save results when train
 task_num: 0 # task num
@@ -8,23 +8,23 @@ bp_every_batch: 16 # mini-batch when train
 eval_every_batch: 1 # mini-batch when evaluate
 pooling: max # What pooling is used to get query vector [mean, max]
 only_val_loss: False # Whether to use only the loss metric on the validation set to monitor the learning process, otherwise, use both loss and acc metrics.
-load_best_ckpt: False # if load best model weight checkpoint after train one task
+load_best_ckpt: True # if load best model weight checkpoint after train one task
 
-check_forgetting_process: True # if check forgetting process
+check_forgetting_process: False # if check forgetting process
 check_key_matching: True # if check key matching frequency
 print_mb_key_matching: False # if print mini-batch key matching frequency
 check_feature: True # if check the feature distribution of image and text
 
 
 # dataset
-dataset_names: [tcga_lung] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
+dataset_names: [tcga_rcc] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
 dataset_label_shift: [0] # The initial labels of the two subtypes of each dataset are 0 and 1.
-dataset_subtype_num: [2] # Number of subtypes in each dataset
+dataset_subtype_num: [3] # Number of subtypes in each dataset
 dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset # the root directory of dataset
 path_split: /{}/datasplit/fold_{}.npz # the path of data split
-path_feat: /{}/feats-l1-s256_{}/pt_files # the dir path of feat
+path_feat: /{}/feats-l1-s512_{}_40/pt_file/pt_files # the dir path of feat
 path_table: /{}/table/{}_path_subtype_x10_processed.csv # the path of table
-path_coords: /data1/chengyinguo/experiments/handle_wsi/CLAM-master/FEATURES_DIRECTORY/lung/h5_files
+path_coords: /data1/chengyinguo/experiments/handle_wsi/CLAM-master/FEATURES_DIRECTORY/h5_files
 class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
 feat_format: pt # instance features format
 batch_size: 1 # Can only be 1.
@@ -36,7 +36,7 @@ total_fold: 10 # total fold number
 base_model_arch: CONCH # base model's architecture [CONCH, ]
 csm_logit_scale: 100 # Cosine similarity matrix logit scale (set default in TOP: https://github.com/miccaiif/TOP)
 alpha: 0.5 # the amplitude factor of tunable vector (set default in TaskRes: https://github.com/geekyutao/TaskRes)
-lambda: 0.5 # the weight of matching loss (set default value)
+lambda: 0 # the weight of matching loss (set default value)
 beta: 0.5 # the weight of class similarity loss (set default value)
 max_norm: 1 # gradient norm (if None, no clipping)
 
@@ -52,9 +52,9 @@ match_size: 5 # N: size of matching keys
 # optimizer
 opt_name: adam # use which optimizer to train the network
 
-adam_lr: 0.001 # adam learning rate
+adam_lr: 0.0005 # adam learning rate
 adam_eps: 0.00000001 # adam eps
-adam_weight_decay: 0.0005 # adam weight decay
+adam_weight_decay: 0.001 # adam weight decay  权重衰减系数，也就是 L2 正则化的强度
 
 # lr_scheduler
 lrs_name: ReduceLROnPlateau # the name of lr scheduler

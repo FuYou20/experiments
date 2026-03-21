@@ -2,6 +2,28 @@
     "0": {
         "_comment": "adapted from CONCH: https://github.com/mahmoodlab/CONCH",
         "classnames": {
+            
+            
+            "tcga_rcc": {
+                "CCRCC": [
+                    "clear cell renal cell carcinoma",
+                    "renal cell carcinoma, clear cell type",
+                    "renal cell carcinoma of the clear cell type",
+                    "clear cell RCC"
+                ],
+                "PRCC": [
+                    "papillary renal cell carcinoma",
+                    "renal cell carcinoma, papillary type",
+                    "renal cell carcinoma of the papillary type",
+                    "papillary RCC"
+                ],
+    "CHRCC": [
+        "chromophobe renal cell carcinoma",
+        "renal cell carcinoma, chromophobe type",
+        "renal cell carcinoma of the chromophobe type",
+        "chromophobe RCC"
+    ]
+            },
             "tcga_lung": {
                 "LUAD": [
                     "lung adenocarcinoma",
@@ -29,27 +51,6 @@
                     "invasive carcinoma of the breast, lobular pattern",
                     "breast ILC"
                 ]
-            },
-            
-            "tcga_rcc": {
-                "CCRCC": [
-                    "clear cell renal cell carcinoma",
-                    "renal cell carcinoma, clear cell type",
-                    "renal cell carcinoma of the clear cell type",
-                    "clear cell RCC"
-                ],
-                "PRCC": [
-                    "papillary renal cell carcinoma",
-                    "renal cell carcinoma, papillary type",
-                    "renal cell carcinoma of the papillary type",
-                    "papillary RCC"
-                ],
-    "CHRCC": [
-        "chromophobe renal cell carcinoma",
-        "renal cell carcinoma, chromophobe type",
-        "renal cell carcinoma of the chromophobe type",
-        "chromophobe RCC"
-    ]
             },
             
             "tcga_esca": {

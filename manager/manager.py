@@ -60,7 +60,7 @@ class Manager(object):
                 d_model=512, 
                 nhead=4, 
                 dim_feedforward=512, 
-                dropout=0.1, 
+                dropout=0.15, 
                 batch_first=True
             ),
             num_layers=1
@@ -85,8 +85,8 @@ class Manager(object):
                 {'params': self.key},
                 {'params': self.prompt},
                  {'params': self.tunable_v},
-                # # 对于 Context Encoder，必须调用 .parameters()
-                # {'params': self.context_encoder.parameters()} 
+                # 对于 Context Encoder，必须调用 .parameters()
+                {'params': self.context_encoder.parameters()} 
             ]
 
             self.optimizer = torch.optim.Adam(

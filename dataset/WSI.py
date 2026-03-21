@@ -100,7 +100,7 @@ class WSIClf(Dataset):
         # 拼接路径：coord_path/slide_id.h5
         # 如果你的文件名是 slide_id.svs.h5，请改为: sid + '.svs.h5'
         h5_path = osp.join(self.coord_path, sid + '.h5') 
-        h5_path = '/data1/chengyinguo/experiments/handle_wsi/CLAM-master/FEATURES_DIRECTORY/lung/h5_files/TCGA-4B-A93V-01Z-00-DX1.C263DC1C-298D-47ED-AAF8-128043828530.h5'
+        
         with h5py.File(h5_path, 'r') as f:
             # CLAM 生成的 key 固定为 'coords'
             coords = torch.from_numpy(f['coords'][:]).float()

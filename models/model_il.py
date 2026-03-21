@@ -7,13 +7,174 @@ import numpy as np
 import matplotlib.pyplot as plt
 from scipy.stats import gaussian_kde
 
-import numpy as np
-import matplotlib.pyplot as plt
-from scipy.stats import gaussian_kde
+import os
+from fast_pytorch_kmeans import KMeans as PyTorchKMeans
+from sklearn.metrics import silhouette_score
 
-import numpy as np
-import matplotlib.pyplot as plt
-from scipy.stats import gaussian_kde
+def gpu_clustering_core_centroid_auto_cosine(X_tensor, min_k=4, max_k=5, top_percent=0.008, text_centroids=None):
+    """
+    修改版：支持纯数据驱动(自动找K) 和 文本先验引导(固定K) 两种模式
+    (设备自适应版：不再强行移动设备，直接使用输入 Tensor 所在的 Device)
+    
+    参数:
+    - X_tensor: 传入的特征张量 (PyTorch Tensor, shape: [N, D] 或更高维)
+    - min_k: 最小聚类数 (Auto Mode)
+    - max_k: 最大聚类数 (Auto Mode)
+    - top_percent: 用于计算Core Centroid时，选取的Top比例
+    - text_centroids: 文本引导的初始质心 (PyTorch Tensor, shape: [K, D])
+    
+    返回:
+    1. X_plot (numpy.ndarray): 降维到2D后的样本坐标 [N, 2]
+    2. labels_plot (numpy.ndarray): 样本对应的聚类标签 [N]
+    3. centroids_plot (numpy.ndarray): 降维到2D后的核心质心坐标 [K, 2]
+    4. cluster_info (dict): 包含每个簇的统计信息的字典 
+    5. all_top_indices_dict (dict): 每个簇最靠近质心的 Top 样本的全局索引
+    6. score_history (list): Auto模式下的轮廓系数得分记录
+    7. core_centroids_high_dim (torch.Tensor): 重新计算后的高维“核心质心”特征向量 [K, D]
+    """
+    # 1. Check Data
+    if not isinstance(X_tensor, torch.Tensor):
+        raise TypeError("⚠️ Input X_tensor must be a PyTorch Tensor.")
+        
+    # [修改点] 动态获取设备，不再重新分配
+    device = X_tensor.device 
+    
+
+    # 直接使用传入的 Tensor
+    X = X_tensor 
+
+    # Flatten and [CRITICAL] L2 Normalize
+    if X.dim() > 2: X = X.reshape(X.shape[0], -1)
+    X = F.normalize(X, p=2, dim=1) 
+   
+
+    score_history = []
+
+    # ======================================================
+    # 分支 A：使用文本引导初始化 (Text-Guided Initialization)
+    # ======================================================
+    if text_centroids is not None:
+   
+        # 将 text_centroids 同步到 X 所在的相同设备
+        text_centroids = text_centroids.to(device)
+        # 确保文本向量也进行了归一化
+        text_centroids = F.normalize(text_centroids, p=2, dim=1) 
+        
+        best_k = text_centroids.shape[0]
+       
+
+        # --- 手写 PyTorch 余弦 K-Means 迭代过程 ---
+        centroids = text_centroids.clone()
+        max_iters = 100
+        for iteration in range(max_iters):
+            sim_matrix = torch.mm(X, centroids.t())
+            labels = torch.argmax(sim_matrix, dim=1)
+            
+            new_centroids = torch.zeros_like(centroids)
+            for k in range(best_k):
+                mask = (labels == k)
+                if mask.sum() > 0:
+                    new_centroids[k] = X[mask].mean(dim=0)
+                else:
+                    new_centroids[k] = centroids[k] # 处理空簇情况
+            
+            new_centroids = F.normalize(new_centroids, p=2, dim=1)
+            
+            if torch.allclose(centroids, new_centroids, atol=1e-4):
+                
+                break
+            centroids = new_centroids
+            
+        original_centroids = centroids
+        
+    # ======================================================
+    # 分支 B：原来的全自动寻找最佳 K 值逻辑
+    # ======================================================
+    else:
+        print(f"🔍 [Auto Mode] Searching for optimal K (range {min_k}-{max_k})...")
+        n_samples = X.shape[0]
+        X_subset = X[torch.randperm(n_samples)[:5000]] if n_samples > 5000 else X
+        best_k, best_score = min_k, -1
+
+        for k in range(min_k, max_k + 1):
+            kmeans_temp = PyTorchKMeans(n_clusters=k, mode='euclidean', verbose=0)
+            labels_temp = kmeans_temp.fit_predict(X_subset)
+            score = silhouette_score(X_subset.cpu().numpy(), labels_temp.cpu().numpy())
+            score_history.append(score)
+            
+            if score > best_score:
+                best_score = score
+                best_k = k
+
+       
+        kmeans = PyTorchKMeans(n_clusters=best_k, mode='euclidean', verbose=0)
+        labels = kmeans.fit_predict(X) 
+        original_centroids = kmeans.centroids
+
+    # ======================================================
+    # 计算 Core Centroids 和 PCA
+    # ======================================================
+    X_mean = X.mean(dim=0)
+    X_centered = X - X_mean
+    U, S, V = torch.pca_lowrank(X_centered, q=2, center=False, niter=2)
+    X_pca = torch.matmul(X_centered, V[:, :2]) 
+
+    
+    core_centroids_high_dim, cluster_info, all_top_indices_dict = [], {}, {}
+
+    for i in range(best_k):
+        mask = (labels == i)
+        indices = torch.nonzero(mask).squeeze()
+        
+        if indices.dim() == 0:
+            indices = indices.unsqueeze(0)
+            
+        if indices.numel() == 0: continue
+            
+        features = X[indices] 
+        curr_centroid = F.normalize(original_centroids[i].unsqueeze(0), p=2, dim=1) 
+        
+        cos_sims = torch.mm(features, curr_centroid.t()).squeeze() 
+        if cos_sims.dim() == 0:
+            cos_sims = cos_sims.unsqueeze(0)
+        
+        num_top = max(1, int(indices.numel() * top_percent))
+        sorted_sim, sorted_indices = torch.sort(cos_sims, descending=True)
+        
+        top_k_rel_indices = sorted_indices[:num_top]
+        top_k_global_indices = indices[top_k_rel_indices]
+        
+        all_top_indices_dict[i] = top_k_global_indices.cpu().numpy()
+        
+        top_features = features[top_k_rel_indices]
+        if top_features.dim() == 1:
+            top_features = top_features.unsqueeze(0)
+            
+        new_core_centroid = top_features.mean(dim=0)
+        new_core_centroid = F.normalize(new_core_centroid.unsqueeze(0), p=2, dim=1).squeeze()
+        
+        core_centroids_high_dim.append(new_core_centroid)
+        cluster_info[i] = {
+            'count': num_top,
+            'total': indices.numel(),
+            'avg_sim': sorted_sim[:num_top].mean().item() 
+        }
+
+    core_centroids_high_dim = torch.stack(core_centroids_high_dim)
+    core_centroids_centered = core_centroids_high_dim - X_mean
+    core_centroids_2d = torch.matmul(core_centroids_centered, V[:, :2])
+
+    # 将用于绘图的数据转回 CPU 和 Numpy
+    X_plot = X_pca.cpu().numpy()
+    labels_plot = labels.cpu().numpy()
+    centroids_plot = core_centroids_2d.cpu().numpy()
+    
+    return X_plot, labels_plot, centroids_plot, cluster_info, all_top_indices_dict, score_history, core_centroids_high_dim
+
+
+
+
+
 
 def visualize_and_extract_multi_cluster_batch_indices(
     all_coords_batch,
@@ -279,7 +440,6 @@ class SelfAttentionModule(nn.Module):
             
         return out
 
-from sklearn.metrics import silhouette_score
 def simple_kmeans_torch(X, k, max_iters=100, tol=1e-4):
     """
     一个简单的 PyTorch GPU 版 K-Means 实现。
@@ -317,9 +477,9 @@ def simple_kmeans_torch(X, k, max_iters=100, tol=1e-4):
             break
             
     return labels, centroids
-import torch
-import torch.nn.functional as F
-from sklearn.metrics import silhouette_score
+
+
+
 
 def process_wsi_clustering_v2(x_list, coords, min_k=2, max_k=5, top_k_percent=0.05):
     """
@@ -638,16 +798,6 @@ def replace_indices_with_coords(cluster_dict, all_coords):
         
     return coords_dict
 
-import torch
-import numpy as np
-
-import torch
-import numpy as np
-
-import torch.nn.functional as F
-
-import torch
-import torch.nn.functional as F
 
 def concat_region_tokens_1(x_list, batch_cluster_indices, pool_ratio=2):
 
@@ -791,6 +941,153 @@ def inspect_x_list(x_list, stage_name="Before"):
 # inspect_x_list(x_list, "Before")
 # x_list = concat_region_tokens(x_list=x_list, batch_cluster_indices=final_results)
 # inspect_x_list(x_list, "After")
+def visualize_and_extract_multi_cluster(
+    all_coords,
+    cluster_dict,
+    density_threshold=98,
+    bw_method=0.3,
+    ax=None,
+    min_region_points=1
+):
+    """
+    可视化 KDE 区域并从 all_coords 中提取落在高密度区域内的所有点（实现标签扩充）。
+    """
+    # 确保输入是 numpy 数组
+    all_coords = np.asarray(all_coords)
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(12, 10), dpi=100)
+
+    # 1. 绘制背景 (zorder=1, 放在最底层)
+    ax.scatter(
+        all_coords[:, 0],
+        all_coords[:, 1],
+        c="#E0E0E0", # 稍微调浅一点灰色，突出前景
+        s=2,
+        alpha=0.4,
+        label="Background",
+        zorder=1
+    )
+
+    colors = plt.cm.tab10.colors
+    expanded_coords_dict = {}
+
+    for i, (cluster_id, coords) in enumerate(cluster_dict.items()):
+        coords = np.asarray(coords)
+        # 循环使用颜色
+        color = colors[i % len(colors)]
+
+        # 2. 绘制该簇的原始散点 (zorder=3, 放在最上层)
+        ax.scatter(
+            coords[:, 0],
+            coords[:, 1],
+            color=color,
+            s=6,
+            alpha=0.8,
+            label=f"Cluster {cluster_id}",
+            zorder=3
+        )
+
+        region_coords_list = []
+
+        # 只有点数足够多才计算 KDE
+        if len(coords) > 3:
+            try:
+                # --- KDE 计算 ---
+                kde = gaussian_kde(coords.T, bw_method=bw_method)
+
+                xmin, ymin = coords.min(axis=0)
+                xmax, ymax = coords.max(axis=0)
+                w, h = xmax - xmin, ymax - ymin
+                # 外扩 20% 以防边缘截断
+                pad_x, pad_y = w * 0.2, h * 0.2
+
+                grid_size = 200
+                xi, yi = np.mgrid[
+                    xmin-pad_x : xmax+pad_x : grid_size*1j,
+                    ymin-pad_y : ymax+pad_y : grid_size*1j
+                ]
+                
+                positions = np.vstack([xi.ravel(), yi.ravel()])
+                zi = kde(positions).reshape(xi.shape)
+
+                # 确定密度阈值
+                level = np.percentile(zi, density_threshold)
+
+                # 3. 绘制填充 (zorder=2, 中间层)
+                ax.contourf(
+                    xi, yi, zi,
+                    levels=[level, zi.max()],
+                    colors=[color],
+                    alpha=0.2,
+                    zorder=2
+                )
+
+                # 4. 绘制轮廓线 (zorder=2)
+                cs = ax.contour(
+                    xi, yi, zi,
+                    levels=[level],
+                    colors=[color],
+                    linewidths=2,
+                    zorder=2
+                )
+
+                # --- 核心改进：区域提取 ---
+                # cs.collections[0] 对应 levels=[level] 这一层的所有路径
+                for path in cs.collections[0].get_paths():
+                    
+                    # 过滤掉过于细碎的噪点区域
+                    if len(path.vertices) < 10:
+                        continue
+                    
+                    # --- 性能优化：Bounding Box 预筛选 ---
+                    # 这一步非常关键！如果在 10万个 all_coords 里直接跑 contains_points 会很慢
+                    # 先算出多边形的矩形边界，筛掉 99% 的无关点
+                    poly_xmin, poly_ymin = path.vertices.min(axis=0)
+                    poly_xmax, poly_ymax = path.vertices.max(axis=0)
+                    
+                    # 稍微外扩一点点 bounding box 增加容错
+                    bbox_mask = (
+                        (all_coords[:, 0] >= poly_xmin) &
+                        (all_coords[:, 0] <= poly_xmax) &
+                        (all_coords[:, 1] >= poly_ymin) &
+                        (all_coords[:, 1] <= poly_ymax)
+                    )
+                    
+                    # 只有落在矩形框内的点，才去进行精细的多边形判定
+                    candidate_points = all_coords[bbox_mask]
+                    
+                    if len(candidate_points) == 0:
+                        continue
+
+                    # 精细判定：点是否在多边形内
+                    inside_mask = path.contains_points(candidate_points)
+                    
+                    # 获取真正的区域内坐标
+                    region_coords = candidate_points[inside_mask]
+
+                    # 只有当区域内点数达到阈值才保留
+                    if len(region_coords) >= min_region_points:
+                        region_coords_list.append(region_coords)
+
+            except Exception as e:
+                print(f"⚠️ Cluster {cluster_id} KDE error: {e}")
+                # 如果计算失败，可以选择跳过或保留原始点（此处选择跳过）
+        
+        # 存入结果字典
+        expanded_coords_dict[cluster_id] = region_coords_list
+
+    # 图表修饰
+    ax.set_title(f"Cluster Regions (Threshold: {density_threshold}%)")
+    
+    # 只有当数据存在且Y轴确实为正时才反转（病理图像通常需要）
+    if len(all_coords) > 0 and all_coords[:, 1].max() > 0:
+        ax.invert_yaxis()
+
+    ax.set_aspect("equal")
+    ax.legend(loc='upper right', fontsize='small')
+
+    return ax, expanded_coords_dict
 class QPMIL_VL(nn.Module):
     """
     The first VL-based framework with Queryable Prototype MIL, QPMIL-VL, specially for incremental WSI classification.
@@ -811,6 +1108,7 @@ class QPMIL_VL(nn.Module):
         self.dtype = base_model.dtype
         self.logit_scale = base_model.logit_scale
         self.device = device
+        self.v_center_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features.pt').to(device)
         self.self_model = SelfAttentionModule(
         feature_dim=512, 
         num_heads=8, 
@@ -836,6 +1134,7 @@ class QPMIL_VL(nn.Module):
             self.penalty_table = self._get_penalty_table(train_key_frequency)
         else:
             self.penalty_table = None
+        
     
 
     def _get_penalty_table(self, train_key_frequency):
@@ -905,8 +1204,436 @@ class QPMIL_VL(nn.Module):
             matching_loss = 1 - ((q_vecs * matched_key) / (mini_batch * self.cfg['match_size'])).sum()
 
         return indices, matching_loss
+    
+    # def _get_bag_feature(self, x_list, indices, mini_batch, coords=None):
+    #     embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
+    #     prototype_features = self.text_encoder(embedding, tokenized_prompts)
+    #     prototype_features = prototype_features / prototype_features.norm(dim=-1, keepdim=True)
+    #     prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1)
 
-    def _get_bag_feature(self, x_list, indices, mini_batch):
+    #     bag_feature_list = []
+    #     TARGET_K = 400 
+
+    #     for i, x in enumerate(x_list):
+    #         # 获取当前切片的坐标
+    #         coords_current = coords[i] if isinstance(coords, list) else coords
+            
+    #         # ================= [维度修复核心] =================
+    #         if x.dim() == 3 and x.shape[0] == 1:
+    #             x = x.squeeze(0) # [N, C]
+    #         if x.dim() == 1:
+    #             x = x.unsqueeze(0)
+    #         if x.dim() != 2:
+    #             print(f"Error Shape: {x.shape}") 
+    #             raise ValueError("x shape is weird!")
+    #         # ================================================
+
+    #         num_patches = x.shape[0]
+    #         current_k = min(TARGET_K, num_patches)
+            
+    #         x_norm = x / x.norm(dim=-1, keepdim=True)
+    #         proto = prototype_features[i]
+    #         scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t())
+            
+    #         # 原始 Top-K 提取 (保留二维结构 [K, match_size])
+    #         topk_logits, topk_indices = torch.topk(scaled_cos_sim_matrix, k=current_k, dim=0)
+            
+    #         # =================================================================
+    #         # 🛑 调试与可视化模块 (仅在推理/测试时执行，不干扰正常训练梯度)
+    #         # =================================================================
+    #         if  i != -1:
+    #             try:
+    #                 coords_2d = coords_current.squeeze(0)
+    #                 idx_tensor = topk_indices.to(coords_2d.device).long()
+    #                 topk_coords = coords_2d[idx_tensor]
+    #                 coords_by_prototype = topk_coords.permute(1, 0, 2)
+
+    #                 result_dict = {
+    #                     p_idx: tensor_slice.detach().cpu().numpy().astype(np.int32) 
+    #                     for p_idx, tensor_slice in enumerate(coords_by_prototype)
+    #                 }
+
+    #                 # 画图并获取过滤后的点
+    #                 threshold = 98
+    #                 if len(x) > 15000:
+    #                     threshold = 99.5
+    #                 ax, result = visualize_and_extract_multi_cluster(
+    #                     cluster_dict=result_dict,  
+    #                     all_coords=coords_2d.detach().cpu().numpy(),
+    #                     density_threshold=threshold
+    #                 )
+                    
+    #                 # 统计去重坐标
+    #                 all_points_list = []
+    #                 for cluster_id, region_list in result.items():
+    #                     if region_list:
+    #                         all_points_list.extend(region_list)
+
+    #                 if all_points_list:
+    #                     # 1. 合并并去重坐标
+    #                     merged_array = np.vstack(all_points_list)
+    #                     unique_coords_2d = np.unique(merged_array, axis=0)
+    #                     num_core_points = len(unique_coords_2d)
+    #                     print(f"✅ KDE 聚类完成，去重后的核心坐标点数量: {num_core_points}")
+
+    #                     # ================= [模块 A：条件可视化控制流] =================
+    #                     import matplotlib.pyplot as plt
+    #                     if num_core_points > 10000:
+    #                         print(f"📈 核心点数量({num_core_points}) > 10000，原始点数量({len(x)})执行图像保存...")
+    #                         save_path = f"high_density_cluster_{num_core_points}_pts.png"
+    #                         ax.figure.savefig(save_path, dpi=300, bbox_inches='tight')
+    #                         print(f"💾 图像已保存至: {save_path}")
+                        
+    #                     # 无论是否保存图像，只要走到这里，就必须关闭画布释放内存！
+    #                     plt.close(ax.figure)
+                        
+    #                     # ================= [模块 B：找回原始下标并提取特征] =================
+    #                     # 将 NumPy 数组转回与 coords_2d 同设备、同类型的 Tensor
+    #                     unique_coords_tensor = torch.tensor(
+    #                         unique_coords_2d, 
+    #                         device=coords_2d.device, 
+    #                         dtype=coords_2d.dtype
+    #                     )
+                        
+    #                     # 利用广播机制进行批量精确匹配
+    #                     is_match = (coords_2d.unsqueeze(1) == unique_coords_tensor.unsqueeze(0)).all(dim=-1)
+                        
+    #                     # 获取所有匹配成功的原始下标
+    #                     original_indices = torch.where(is_match.any(dim=1))[0]
+                        
+    #                     # 提取对应的原始特征 x
+    #                     core_features = x[original_indices] # 形状: [num_core_points, C]
+                        
+    #                     print(f"🎯 成功提取 KDE 过滤后的核心特征，形状为: {core_features.shape}")
+
+    #                 else:
+    #                     print("⚠️ 没有提取到任何高密度坐标点。")
+    #                     import matplotlib.pyplot as plt
+    #                     if ax is not None:
+    #                         plt.close(ax.figure) # 没有点也要释放后台画布
+                            
+    #             except Exception as e:
+    #                 print(f"⚠️ 聚类可视化运行失败，跳过: {e}")
+    #                 import matplotlib.pyplot as plt
+    #                 if 'ax' in locals() and ax is not None:
+    #                     plt.close(ax.figure) # 报错了也要防止内存泄漏
+
+    #         # =================================================================
+    #         # 🚀 主干网络计算流 (严格保持形状为 [K, match_size, C])
+    #         # =================================================================
+            
+    #         # 必须使用原始的 topk_indices，否则维度会崩塌！
+    #         # 1. 维度扩充以适配 Transformer (batch_first=True)
+    #         # 将 [N_core, C] 变为 [1, N_core, C]
+    #         feat_seq = core_features.unsqueeze(0) 
+            
+    #         # 2. 上下文增强：让所有高价值 Patch 互相通信，重构全局拓扑！
+    #         feat_seq_enhanced = self.context_encoder(feat_seq) # 形状保持 [1, N_core, C]
+            
+    #         # 3. 降维恢复
+    #         core_features_enhanced = feat_seq_enhanced.squeeze(0) # [N_core, C]
+            
+            
+            
+    #         # 7. 原型级别平均，生成最终切片特征
+    #         bag_feature = torch.mean(core_features_enhanced, dim=0, keepdim=True) # [1, C]
+    #         bag_feature_list.append(bag_feature)
+
+    #     bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
+    #     bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
+    #     bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+
+    #     return bag_feature
+
+    # def _get_bag_feature(self, x_list, indices, mini_batch):
+    #     """
+    #     Prototype-guided Aggregation
+    #     Adapted from TOP: https://github.com/miccaiif/TOP
+
+    #     :param x_list: [Tensor(B=1, N, C), ], list of multiple WSI samples.
+    #     :param indices: Tensor(MB, match_size), the matching indices.
+    #     :param mini_batch: the mini-batch size.
+    #     :return: bag-level feature: Tensor(MB, 1, C).
+    #     """
+    #     embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
+    #     prototype_features = self.text_encoder(embedding, tokenized_prompts)
+    #     prototype_features = prototype_features / prototype_features.norm(dim=-1, keepdim=True)
+    #     prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
+
+    #     bag_feature_list = []
+    #     K_pooling = 1000
+
+    #     # 设定 K
+    #     TARGET_K = 1000 
+       
+
+    #     for i, x in enumerate(x_list):
+    #         # ================= [维度修复核心] =================
+    #         # 原始 x 可能是 [1, N, C] 或 [N, C]
+            
+    #         # 1. 安全降维：只去掉第0个维度（Batch维度）
+    #         if x.dim() == 3 and x.shape[0] == 1:
+    #             x = x.squeeze(0) # [N, C]
+            
+    #         # 2. 形状保护：如果 N=1，squeeze可能会把它变成 [C]，必须恢复成 [1, C]
+    #         if x.dim() == 1:
+    #             x = x.unsqueeze(0)
+                
+    #         # 3. 再次确认：必须是 [N, C]
+    #         if x.dim() != 2:
+    #             # 最后的防线：打印调试信息
+    #             print(f"Error Shape: {x.shape}") 
+    #             raise ValueError("x shape is weird!")
+    #         # ================================================
+
+    #         # 获取当前 Patch 数量 N
+    #         num_patches = x.shape[0]
+            
+    #         # 动态 K：如果 N < 10，就取 N
+    #         # current_k = len(x) * 0.05
+    #         # current_k = int(current_k)
+    #         current_k = min(TARGET_K, num_patches)
+            
+    #         # 归一化
+    #         x_norm = x / x.norm(dim=-1, keepdim=True)
+            
+    #         # 计算相似度 [N, match_size]
+    #         # 这里必须保证结果是二维的
+    #         proto = prototype_features[i] # [match_size, C]
+    #         scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t())
+            
+    #         # 调试打印 (如果还报错，把这行注释打开，看看是不是变成了 [8])
+    #         # if scaled_cos_sim_matrix.dim() != 2:
+    #         #     print(f"Sim Matrix collapsed! Shape: {scaled_cos_sim_matrix.shape}")
+            
+
+    #         topk_logits, topk_indices = torch.topk(scaled_cos_sim_matrix, k=current_k, dim=0)
+
+    #         # 1. 获取特征 [K, match_size, C]
+    #         topk_features = x[topk_indices] 
+
+    #         # 2. 变形、连续化并展平 [1, match_size * K, C]
+    #         feat_seq = topk_features.permute(1, 0, 2).contiguous().reshape(1, -1, topk_features.size(-1))
+
+    #         # 3. 全局自注意力交互 (5000个Patch在一个大池子里交互)
+    #         feat_seq_enhanced = self.context_encoder(feat_seq)
+
+    #         # 4. 精准还原形状 [K, match_size, C]
+    #         match_size = topk_features.size(1) # 5
+    #         current_k = topk_features.size(0)  # 1000
+    #         topk_features_enhanced = feat_seq_enhanced.reshape(match_size, current_k, -1).permute(1, 0, 2).contiguous()
+
+    #         # 5. Softmax & 加权聚合
+    #         topk_weights = torch.softmax(topk_logits, dim=0) # [K, match_size]
+    #         # 结果: [match_size, C] (即 [5, 512])
+    #         proto_specific_features = (topk_features_enhanced * topk_weights.unsqueeze(-1)).sum(dim=0) 
+
+    #         # 6. 核心修改：保留原型特征，展平以保留全量信息
+    #         # [match_size, C] -> [1, match_size * C] (即 [1, 2560])
+    #         bag_feature = torch.mean(proto_specific_features, dim=0, keepdim=True)
+
+    #         bag_feature_list.append(bag_feature)
+            
+            
+    #     bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
+    #     bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
+    #     bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+
+    #     return bag_feature
+    # def _get_bag_feature(self, x_list, indices, mini_batch,coords=None):
+    #     """
+    #     Prototype-guided Aggregation
+    #     Adapted from TOP: https://github.com/miccaiif/TOP
+
+    #     :param x_list: [Tensor(B=1, N, C), ], list of multiple WSI samples.
+    #     :param indices: Tensor(MB, match_size), the matching indices.
+    #     :param mini_batch: the mini-batch size.
+    #     :return: bag-level feature: Tensor(MB, 1, C).
+    #     """
+    #     embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
+    #     prototype_features = self.text_encoder(embedding, tokenized_prompts)
+    #     prototype_features = prototype_features / prototype_features.norm(dim=-1, keepdim=True)
+    #     prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
+
+    #     bag_feature_list = []
+    #     K_pooling = 1000
+
+    #     # 设定 K
+    #     TARGET_K = 1000 
+       
+
+    #     for i, x in enumerate(x_list):
+    #         # ================= [维度修复核心] =================
+    #         # 原始 x 可能是 [1, N, C] 或 [N, C]
+            
+    #         # 1. 安全降维：只去掉第0个维度（Batch维度）
+    #         if x.dim() == 3 and x.shape[0] == 1:
+    #             x = x.squeeze(0) # [N, C]
+            
+    #         # 2. 形状保护：如果 N=1，squeeze可能会把它变成 [C]，必须恢复成 [1, C]
+    #         if x.dim() == 1:
+    #             x = x.unsqueeze(0)
+                
+    #         # 3. 再次确认：必须是 [N, C]
+    #         if x.dim() != 2:
+    #             # 最后的防线：打印调试信息
+    #             print(f"Error Shape: {x.shape}") 
+    #             raise ValueError("x shape is weird!")
+    #         # ================================================
+
+    #         # 获取当前 Patch 数量 N
+    #         num_patches = x.shape[0]
+            
+    #         # 动态 K：如果 N < 10，就取 N
+    #         # current_k = len(x) * 0.05
+    #         # current_k = int(current_k)
+    #         current_k = min(TARGET_K, num_patches)
+            
+    #         # 归一化
+    #         x_norm = x / x.norm(dim=-1, keepdim=True)
+            
+    #         # 计算相似度 [N, match_size]
+    #         # 这里必须保证结果是二维的
+    #         proto = prototype_features[i] # [match_size, C]
+    #         scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t())
+            
+    #         # 调试打印 (如果还报错，把这行注释打开，看看是不是变成了 [8])
+    #         # if scaled_cos_sim_matrix.dim() != 2:
+    #         #     print(f"Sim Matrix collapsed! Shape: {scaled_cos_sim_matrix.shape}")
+            
+
+    #         # Top-K Pooling
+    #         # 在 dim=0 (Patch维度) 上取 topk
+    #         topk_logits, topk_indices = torch.topk(scaled_cos_sim_matrix, k=current_k, dim=0)
+
+    #         # 取特征 [K, match_size, C]
+    #         topk_features = x[topk_indices] 
+    #         feat_seq = topk_features.permute(1, 0, 2)
+    #         feat_seq_enhanced = self.context_encoder(feat_seq)
+    #         topk_features_enhanced = feat_seq_enhanced.permute(1, 0, 2)
+            
+
+    #         # Softmax & 聚合
+    #         topk_weights = torch.softmax(topk_logits, dim=0) # [K, match_size]
+    #         # proto_specific_features = (topk_features * topk_weights.unsqueeze(-1)).sum(dim=0) # [match_size, C]
+    #         proto_specific_features = (topk_features_enhanced * topk_weights.unsqueeze(-1)).sum(dim=0)
+
+    #         # 全局平均
+    #         bag_feature = torch.mean(proto_specific_features, dim=0, keepdim=True) # [1, C]
+
+    #         bag_feature_list.append(bag_feature)
+    #     bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
+    #     bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
+    #     bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+
+    #     return bag_feature
+    
+    # def _get_bag_feature(self, x_list, indices, mini_batch, coords=None):
+    #     embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
+    #     prototype_features = self.text_encoder(embedding, tokenized_prompts)
+    #     prototype_features = prototype_features / prototype_features.norm(dim=-1, keepdim=True)
+    #     prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1)
+
+    #     bag_feature_list = []
+        
+    #     # ================= [新增：核心超参数] =================
+    #     ANCHOR_K = 600    # 核心锚点数量（高置信度的高密度语义中心）
+    #     NEIGHBOR_M = 8   # 每个锚点向外扩张的物理邻居数量（25代表大约 5x5 的微环境区块）
+    #     # ======================================================
+
+    #     for i, x in enumerate(x_list):
+    #         # 获取当前切片的坐标，并确保其形状为 [N, 2]
+    #         coords_current = coords[i] if isinstance(coords, list) else coords
+    #         coords_2d = coords_current.view(-1, 2) 
+
+    #         # ================= [维度修复核心] =================
+    #         if x.dim() == 3 and x.shape[0] == 1:
+    #             x = x.squeeze(0) # [N, C]
+    #         if x.dim() == 1:
+    #             x = x.unsqueeze(0)
+    #         if x.dim() != 2:
+    #             print(f"Error Shape: {x.shape}") 
+    #             raise ValueError("x shape is weird!")
+    #         # ================================================
+
+    #         num_patches = x.shape[0]
+    #         current_anchor_k = min(ANCHOR_K, num_patches)
+    #         current_neighbor_m = min(NEIGHBOR_M, num_patches)
+            
+    #         # 计算全图的语义相似度
+    #         x_norm = x / x.norm(dim=-1, keepdim=True)
+    #         proto = prototype_features[i]
+    #         scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t()) # [N, match_size]
+
+    #         # =================================================================
+    #         # 🚀 模块 A: 锚点驱动的拓扑邻域扩张 (全 GPU 张量计算)
+    #         # =================================================================
+            
+    #         # 1. 确立语义锚点 (取所有原型中响应最高的得分作为该 Patch 的代表分)
+    #         max_sim_scores, _ = torch.max(scaled_cos_sim_matrix, dim=-1) # [N]
+    #         _, anchor_indices = torch.topk(max_sim_scores, k=current_anchor_k, dim=0) # [ANCHOR_K]
+            
+    #         # 2. 提取物理坐标
+    #         anchor_coords = coords_2d[anchor_indices].float() # [ANCHOR_K, 2]
+    #         all_coords_float = coords_2d.float()              # [N, 2]
+            
+    #         # 3. 计算物理距离矩阵：锚点到全图所有 Patch 的真实欧氏距离
+    #         # cdist 高度优化，瞬间完成 [ANCHOR_K, N] 的矩阵计算
+    #         dist_matrix = torch.cdist(anchor_coords, all_coords_float, p=2)
+            
+    #         # 4. 检索微环境：为每个锚点找到最近的 M 个物理邻居
+    #         # largest=False 表示距离越小越好
+    #         _, neighbor_indices = torch.topk(dist_matrix, k=current_neighbor_m, dim=-1, largest=False) 
+            
+    #         # 5. 展平并去重：得到"核心锚点 + 周围微环境"的综合索引集合
+    #         context_indices = torch.unique(neighbor_indices.view(-1))
+            
+    #         # =================================================================
+    #         # 🛡️ 模块 B: 轻量级噪声过滤 (剔除被卷入的纯白底/伪影)
+    #         # =================================================================
+    #         context_scores = max_sim_scores[context_indices]
+            
+    #         # 动态剔除该集合中得分排在最末尾 5% 的极度无关点（通常是纯背景）
+    #         # 注意：如果你预处理已经完全切干净了白底，这一步可以不要，直接 core_indices = context_indices
+    #         threshold_val = torch.quantile(context_scores, 0.05)
+    #         valid_mask = context_scores > threshold_val
+    #         core_indices = context_indices[valid_mask]
+            
+    #         # 极小概率的安全兜底：如果过滤太狠导致为空，就退回锚点
+    #         if len(core_indices) == 0:
+    #             core_indices = anchor_indices
+
+    #         # 提取最终用于 Transformer 的干净、且具备拓扑连贯性的特征
+    #         core_features = x[core_indices] # [N_core, C]
+            
+    #         # 打印监控日志 (仅在调试时查看)
+    #         # print(f"🎯 锚点: {current_anchor_k} 个 -> 拓扑扩张去重: {len(context_indices)} 个 -> 过滤底噪最终保留: {len(core_indices)} 个")
+
+    #         # =================================================================
+    #         # 🚀 模块 C: 主干网络计算流 (Transformer 全局视野交互)
+    #         # =================================================================
+            
+    #         # 1. 维度扩充以适配 Transformer (batch_first=True)
+    #         feat_seq = core_features.unsqueeze(0) # [1, N_core, C]
+            
+    #         # 2. 上下文增强：让锚点和它的微环境邻居们在同一个空间内相互通信
+    #         feat_seq_enhanced = self.context_encoder(feat_seq) # [1, N_core, C]
+            
+    #         # 3. 降维恢复
+    #         core_features_enhanced = feat_seq_enhanced.squeeze(0) # [N_core, C]
+            
+    #         # 4. 全局聚合生成切片级特征 (Global Average Pooling)
+    #         bag_feature = torch.mean(core_features_enhanced, dim=0, keepdim=True) # [1, C]
+            
+    #         bag_feature_list.append(bag_feature)
+
+    #     # 合并当前 Mini-batch 内的所有切片特征
+    #     bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
+    #     bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
+    #     bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+
+    #     return bag_feature
+    def _get_bag_feature(self, x_list, indices, mini_batch,coords=None):
         """
         Prototype-guided Aggregation
         Adapted from TOP: https://github.com/miccaiif/TOP
@@ -922,71 +1649,80 @@ class QPMIL_VL(nn.Module):
         prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
 
         bag_feature_list = []
-        K_pooling = 1000
-
-        # 设定 K
-        TARGET_K = 1000 
-       
-
         for i, x in enumerate(x_list):
-            # ================= [维度修复核心] =================
-            # 原始 x 可能是 [1, N, C] 或 [N, C]
-            
-            # 1. 安全降维：只去掉第0个维度（Batch维度）
-            if x.dim() == 3 and x.shape[0] == 1:
-                x = x.squeeze(0) # [N, C]
-            
-            # 2. 形状保护：如果 N=1，squeeze可能会把它变成 [C]，必须恢复成 [1, C]
-            if x.dim() == 1:
-                x = x.unsqueeze(0)
-                
-            # 3. 再次确认：必须是 [N, C]
-            if x.dim() != 2:
-                # 最后的防线：打印调试信息
-                print(f"Error Shape: {x.shape}") 
-                raise ValueError("x shape is weird!")
-            # ================================================
+           
 
-            # 获取当前 Patch 数量 N
-            num_patches = x.shape[0]
-            
-            # 动态 K：如果 N < 10，就取 N
-            # current_k = len(x) * 0.05
-            # current_k = int(current_k)
-            current_k = min(TARGET_K, num_patches)
-            
-            # 归一化
+            # 只需要高判别区域内的特征
+            x = x.squeeze()
             x_norm = x / x.norm(dim=-1, keepdim=True)
             
-            # 计算相似度 [N, match_size]
-            # 这里必须保证结果是二维的
-            proto = prototype_features[i] # [match_size, C]
-            scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * (x_norm @ proto.t())
+            X_2d, y_labels, core_centroids, info, all_top_indices, scores, cm = gpu_clustering_core_centroid_auto_cosine(
+                X_tensor=x_norm, top_percent=0.05, text_centroids=self.v_center_features
+            )
+            momentum = 0.999 # 动量系数（推荐 0.9 到 0.999）
             
-            # 调试打印 (如果还报错，把这行注释打开，看看是不是变成了 [8])
-            # if scaled_cos_sim_matrix.dim() != 2:
-            #     print(f"Sim Matrix collapsed! Shape: {scaled_cos_sim_matrix.shape}")
+            with torch.no_grad(): # 绝对不能让更新操作计入计算图
+                # cm 包含了当前切片中存在的簇的平均特征
+                # 由于我们在聚类函数中跳过了空簇，cm 的行数可能小于 K
+                # 但 all_top_indices 的 keys() 记录了究竟是哪些簇存在
+                
+                # cm 此时是一个 Tensor，将其移到和 v_center_features 相同的设备
+                cm = cm.to(self.v_center_features.device)
+                
+                for idx, cluster_id in enumerate(all_top_indices.keys()):
+                    # 获取当前切片中第 cluster_id 簇的视觉平均特征
+                    curr_visual_centroid = cm[idx] 
+                    
+                    # 动量更新公式： m * 老特征 + (1-m) * 新特征
+                    self.v_center_features[cluster_id] = (
+                        momentum * self.v_center_features[cluster_id] + 
+                        (1.0 - momentum) * curr_visual_centroid
+                    )
+                
+                # 【极其关键】更新后必须重新 L2 归一化，拉回单位超球面上
+                self.v_center_features = F.normalize(self.v_center_features, p=2, dim=1)
             
+            result_dict = {}
+            for cluster_id, val in all_top_indices.items():
+                # [修改点]：使用 torch.as_tensor 转换为 Tensor，并指定设备为 x.device
+                result_dict[cluster_id] = torch.as_tensor(val, device=x.device)
+            # 1. 定义你想要关注的聚类簇下标
+            target_clusters = [0, 2, 3]
+            transformed_features_list = [] # 用于存放各个簇经过 Transformer 后的特征
 
-            # Top-K Pooling
-            # 在 dim=0 (Patch维度) 上取 topk
-            topk_logits, topk_indices = torch.topk(scaled_cos_sim_matrix, k=current_k, dim=0)
+            for cid in target_clusters:
+                if cid in result_dict:
+                    # 1. 提取当前簇的特征
+                    cluster_indices = result_dict[cid]
+                    cluster_features = x[cluster_indices]  # [N_cid, 512]
+                    
+                    # 2. 扩充 Batch 维度送入 Transformer
+                    transformer_input = cluster_features.unsqueeze(0) # [1, N_cid, 512]
+                    
+                    # 3. 独立送入 Transformer (只在当前簇内部计算 Self-Attention)
+                    cluster_output = self.context_encoder(transformer_input) # [1, N_cid, 512]
+                    
+                    # 4. 剥离 Batch 维度并收集
+                    transformed_features_list.append(cluster_output.squeeze(0)) # [N_cid, 512]
+                else:
+                    print(f"⚠️ Warning: Cluster {cid} not found in this WSI.")
 
-            # 取特征 [K, match_size, C]
-            topk_features = x[topk_indices] 
-            feat_seq = topk_features.permute(1, 0, 2)
-            feat_seq_enhanced = self.context_encoder(feat_seq)
-            topk_features_enhanced = feat_seq_enhanced.permute(1, 0, 2)
-            
+            # 5. 将处理好的各簇特征拼接成一个大的 Tensor
+            if len(transformed_features_list) > 0:
+                # 拼接成一个统一的 2D Tensor
+                # 比如 [N0, 512] + [N2, 512] + [N3, 512] -> [N_total, 512]
+                output_features = torch.cat(transformed_features_list, dim=0) 
+            else:
+                # 极端后备方案：如果全都没找到，直接拿原图特征过一遍防止报错
+                output_features = self.context_encoder(x.unsqueeze(0)).squeeze(0)
 
-            # Softmax & 聚合
-            topk_weights = torch.softmax(topk_logits, dim=0) # [K, match_size]
-            # proto_specific_features = (topk_features * topk_weights.unsqueeze(-1)).sum(dim=0) # [match_size, C]
-            proto_specific_features = (topk_features_enhanced * topk_weights.unsqueeze(-1)).sum(dim=0)
-
-            # 全局平均
-            bag_feature = torch.mean(proto_specific_features, dim=0, keepdim=True) # [1, C]
-
+            # ==========================================
+            # 后面的代码保持完全不变，无缝衔接！
+            # output_features 现在的 shape 是 [N_total, C]
+            # ==========================================
+            scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * output_features @ prototype_features[i].t() # [N_total, match_size]
+            weighted_aggregation_matrix = torch.softmax(scaled_cos_sim_matrix, dim=0)
+            bag_feature = torch.mean(weighted_aggregation_matrix.t() @ output_features, dim=0, keepdim=True) # [1, C]
             bag_feature_list.append(bag_feature)
         bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
         bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
@@ -1019,8 +1755,9 @@ class QPMIL_VL(nn.Module):
                 matching indices: Tensor(MB, match_size).
                 feature dict: the image (bag-level) feature and text (enhanced class) feature.
         """
+        
         mini_batch = len(x_list)
-        print(x_list[0].device,coords[0].device)
+        # print(x_list[0].device,coords[0].device)
         
         # 聚类，获得 zhixin
     #     clustered_indices = process_wsi_clustering_v2(
@@ -1071,7 +1808,7 @@ class QPMIL_VL(nn.Module):
 
         # Vision Branch (QPMIL)
         indices, matching_loss = self._query_prototype_pool(x_list, mini_batch, eval) # Prototype Pool [MB, match_size]
-        bag_feature = self._get_bag_feature(x_list, indices, mini_batch) # Prototype-guided Aggregation  [MB, 1, C]
+        bag_feature = self._get_bag_feature(x_list, indices, mini_batch,coords=coords) # Prototype-guided Aggregation  [MB, 1, C]
 
         # Language Branch (CFE)
         enhanced_class_feature = self.tunable_v_learner(self.prompt_learner.class_ensemble_feature) # Tunable Vector [num_cls, C]
@@ -1087,6 +1824,7 @@ class QPMIL_VL(nn.Module):
         else: # train
             # class similarity loss
             class_sim_loss = self._compute_class_sim_loss(enhanced_class_feature)
+            matching_loss = matching_loss * 0.0
             loss_dict = {
                 'matching_loss': matching_loss.float(),
                 'class_sim_loss': class_sim_loss.float()
@@ -1098,3 +1836,7 @@ class QPMIL_VL(nn.Module):
             }
 
             return logits.float(), loss_dict, indices, feature_dict
+        
+        
+        
+        
