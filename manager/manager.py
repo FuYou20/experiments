@@ -16,7 +16,144 @@ from models.conch import create_model_from_pretrained
 from models import freeze_weight, set_tunable_v, QPMIL_VL, EarlyStopping
 from dataset import get_data_loaders, get_sids
 
+import math
 
+
+class MRBlock(nn.Module):
+    """
+    Manifold Residual Block (MR Block)
+    用于替换 MIL 模型内部的 nn.Linear 层，缓解过拟合，保护特征的流形几何结构。
+    """
+    def __init__(self, in_features, out_features, r=64, bias=True):
+        """
+        参数:
+            in_features: 输入特征维度 (对应论文中的 d_0)
+            out_features: 输出特征维度 (对应论文中的 d_1)
+            r: 低秩路径的秩 (论文附录 G.2 建议默认为 64)
+            bias: 是否包含偏置 (为了完美兼容标准的 nn.Linear)
+        """
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.r = r
+        
+        # ==========================================
+        # 路径 A: 几何锚点 (Geometric Anchor) - 对应矩阵 B
+        # ==========================================
+        self.anchor = nn.Linear(in_features, out_features, bias=False)
+        # 论文消融实验 (Table 5/11) 表明，Kaiming Uniform 配合 sqrt(5) 效果最稳健
+        nn.init.kaiming_uniform_(self.anchor.weight, a=math.sqrt(5))
+        # 核心操作：冻结该路径，不参与梯度更新！
+        self.anchor.weight.requires_grad = False 
+        
+        # ==========================================
+        # 路径 B: 低秩残差路径 (Low-rank Residual Path, LRP)
+        # ==========================================
+        # 1. 降维投影 (对应矩阵 W2)
+        self.w2 = nn.Linear(in_features, r, bias=False)
+        nn.init.kaiming_uniform_(self.w2.weight, a=math.sqrt(5))
+        
+        # 2. 激活函数
+        self.act = nn.GELU()
+        
+        # 3. 升维投影 (对应矩阵 W1)
+        self.w1 = nn.Linear(r, out_features, bias=False)
+        # 核心操作：初始化为 0。确保训练的第 0 步，LRP 路径输出为 0，模型等同于随机投影
+        nn.init.zeros_(self.w1.weight)
+        
+        # 可选的偏置项 (为了完美替换普通 Linear)
+        if bias:
+            self.bias = nn.Parameter(torch.zeros(out_features))
+        else:
+            self.register_parameter('bias', None)
+
+    def forward(self, x):
+        # 1. 计算固定几何映射 (保持原始特征流形结构)
+        path_a = self.anchor(x)
+        
+        # 2. 计算任务特定的低秩残差适应
+        path_b = self.w1(self.act(self.w2(x)))
+        
+        # 3. 合并两条路径
+        out = path_a + path_b
+        
+        # 4. 加上偏置（如果有）
+        if self.bias is not None:
+            out = out + self.bias
+            
+        return out
+
+class MR_MultiheadAttention(nn.Module):
+    def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64):
+        super().__init__()
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        assert self.head_dim * num_heads == self.embed_dim, "embed_dim 必须能被 num_heads 整除"
+
+        # 使用 MRBlock 替代原生的 nn.Linear
+        self.q_proj = MRBlock(embed_dim, embed_dim, r=r)
+        self.k_proj = MRBlock(embed_dim, embed_dim, r=r)
+        self.v_proj = MRBlock(embed_dim, embed_dim, r=r)
+        self.out_proj = MRBlock(embed_dim, embed_dim, r=r)
+        
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, query, key, value):
+        # 默认 batch_first=True, shape: [B, L, D]
+        B, L_q, _ = query.size()
+        _, L_k, _ = key.size()
+
+        # 1. 线性映射并分头
+        q = self.q_proj(query).view(B, L_q, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(key).view(B, L_k, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(value).view(B, L_k, self.num_heads, self.head_dim).transpose(1, 2)
+
+        # 2. 计算注意力分数
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        attn_weights = torch.softmax(scores, dim=-1)
+        attn_weights = self.dropout(attn_weights)
+
+        # 3. 聚合 Value
+        attn_output = torch.matmul(attn_weights, v)
+        
+        # 4. 拼接多头并经过最终的 MRBlock 输出映射
+        attn_output = attn_output.transpose(1, 2).contiguous().view(B, L_q, self.embed_dim)
+        out = self.out_proj(attn_output)
+
+        # 返回输出和平均注意力权重（保持与 PyTorch 原生 API 一致）
+        return out, attn_weights.mean(dim=1)
+class MR_TransformerEncoderLayer(nn.Module):
+    def __init__(self, d_model=512, nhead=4, dim_feedforward=512, dropout=0.15, r=64):
+        super().__init__()
+        # 使用基于 MR 的 Attention
+        self.self_attn = MR_MultiheadAttention(embed_dim=d_model, num_heads=nhead, dropout=dropout, r=r)
+
+        # 替换 FFN 中的两个线性层
+        self.linear1 = MRBlock(d_model, dim_feedforward, r=r)
+        self.linear2 = MRBlock(dim_feedforward, d_model, r=r)
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+        self.activation = nn.GELU()
+
+    # 👉 修复点：添加了 src_mask, src_key_padding_mask 和 **kwargs 兼容 PyTorch 底层调用
+    def forward(self, src, src_mask=None, src_key_padding_mask=None, **kwargs):
+        # 1. Self-Attention 模块
+        # 因为在你的 MIL 场景下（对聚类后的特征做 Attention）没有 padding，所以直接传入 src 即可
+        src2, _ = self.self_attn(src, src, src)
+        src = src + self.dropout1(src2)
+        src = self.norm1(src)
+
+        # 2. FFN 模块
+        src2 = self.linear2(self.dropout2(self.activation(self.linear1(src))))
+        src = src + self.dropout3(src2)
+        src = self.norm2(src)
+        
+        return src
 class Manager(object):
     def __init__(self, cfg):
         self.cfg = cfg
@@ -55,20 +192,29 @@ class Manager(object):
         self.sids = get_sids(self.data_loader)
         # 1. 定义 Context Encoder (Transformer)
         # 1. 定义 Context Encoder (Transformer)
+        r_val = 64 
+        
+        # 1. 替换 Context Encoder (仅包装一层我们手写的 Layer)
         self.context_encoder = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(
+            MR_TransformerEncoderLayer(
                 d_model=512, 
                 nhead=4, 
                 dim_feedforward=512, 
-                dropout=0.15, 
-                batch_first=True
+                dropout=0.15,
+                r=r_val
             ),
             num_layers=1
-        ).to(self.device) # 别忘了 .to(device)
+        ).to(self.device)
+        # 1. 定义标准的 Multihead Cross-Attention 模块
+        self.cross_attention = MR_MultiheadAttention(
+            embed_dim=512, 
+            num_heads=4, 
+            dropout=0.15, 
+            r=r_val
+        ).to(self.device)
 
         # 2. (可选) 打印出来，就像你打印 key 和 prompt 一样，确认结构
         print('[setup] Context Encoder initialized:\n{}'.format(self.context_encoder))
-
         # 3. 配置优化器 (这是最关键的一步)
         if cfg['opt_name'] == 'adam':
             # 初始化 key 和 prompt (保持你原有的代码)
@@ -79,14 +225,17 @@ class Manager(object):
             self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
 
             # ==========================================
-            # [核心] 把所有东西塞进参数组列表
+            # [核心修改] 把所有东西塞进参数组列表，并过滤冻结权重
             # ==========================================
             param_groups = [
                 {'params': self.key},
                 {'params': self.prompt},
-                 {'params': self.tunable_v},
-                # 对于 Context Encoder，必须调用 .parameters()
-                {'params': self.context_encoder.parameters()} 
+                {'params': self.tunable_v},
+                
+                # [修改点]：只将 requires_grad 为 True 的参数传给优化器
+                # 这样就能完美避开 MRBlock 里面被冻结的 Geometric Anchor 权重
+                {'params': filter(lambda p: p.requires_grad, self.context_encoder.parameters())},
+                {'params': filter(lambda p: p.requires_grad, self.cross_attention.parameters())}
             ]
 
             self.optimizer = torch.optim.Adam(
@@ -95,7 +244,6 @@ class Manager(object):
                 weight_decay=cfg['adam_weight_decay'],
                 eps=cfg['adam_eps']
             )
-
             print('[setup] Optimizer created. Including ContextEncoder params.')
             
         else:
@@ -128,7 +276,7 @@ class Manager(object):
 
             # model
             set_tunable_v(self.tunable_v, self.cfg['task_num']) # Only the tunable vectors of the current dataset classes are trained.
-            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key, self.prompt, self.tunable_v, self.current_ensemble_classes, self.train_key_frequency,self.context_encoder)
+            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key, self.prompt, self.tunable_v, self.current_ensemble_classes, self.train_key_frequency,self.context_encoder,self.cross_attention)
             print('[setup] Model construction completed')
 
             # optimizer

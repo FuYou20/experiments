@@ -1093,7 +1093,7 @@ class QPMIL_VL(nn.Module):
     The first VL-based framework with Queryable Prototype MIL, QPMIL-VL, specially for incremental WSI classification.
     Paper: https://arxiv.org/abs/2410.10573
     """
-    def __init__(self, cfg, base_model, device, key, prompt, tunable_v, current_ensemble_classes, train_key_frequency,context_encoder):
+    def __init__(self, cfg, base_model, device, key, prompt, tunable_v, current_ensemble_classes, train_key_frequency,context_encoder,cross_attention):
         """
         :param cfg: the dict of configuration parameters.
         :param base_model: the basic pre-trained VL model, e.g., CONCH.
@@ -1109,14 +1109,10 @@ class QPMIL_VL(nn.Module):
         self.logit_scale = base_model.logit_scale
         self.device = device
         self.v_center_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features.pt').to(device)
-        self.self_model = SelfAttentionModule(
-        feature_dim=512, 
-        num_heads=8, 
-        dropout=0.1,
-        has_residual=True,
-        has_norm=True
-    ).to(device)
+        
+        
         self.context_encoder = context_encoder
+        self.cross_attention = cross_attention
         """
         Trainable parameters:
             - Vision branch: key-prompt pairs in Prototype Pool (key, prompt)
@@ -1720,10 +1716,28 @@ class QPMIL_VL(nn.Module):
             # 后面的代码保持完全不变，无缝衔接！
             # output_features 现在的 shape 是 [N_total, C]
             # ==========================================
-            scaled_cos_sim_matrix = self.cfg['csm_logit_scale'] * output_features @ prototype_features[i].t() # [N_total, match_size]
-            weighted_aggregation_matrix = torch.softmax(scaled_cos_sim_matrix, dim=0)
-            bag_feature = torch.mean(weighted_aggregation_matrix.t() @ output_features, dim=0, keepdim=True) # [1, C]
+            # 1. 扩充 Batch 维度以适应 batch_first=True 的输入要求
+            # Query (原型): [1, match_size, C]
+            Q = prototype_features[i].unsqueeze(0) 
+            
+            # Key & Value (筛选后的 Patch 特征): [1, N_total, C]
+            K_V = output_features.unsqueeze(0)
+            
+            # 2. 抛入标准的交叉注意力模块
+            # attn_output shape: [1, match_size, C]
+            # attn_weights shape: [1, match_size, N_total] (包含了每个原型对每个 Patch 的注意力分数)
+            attn_output, attn_weights = self.cross_attention(
+                query=Q,
+                key=K_V,
+                value=K_V
+            )
+            
+            # 3. 聚合为 WSI 级别的特征
+            # 剥离 Batch 维度变为 [match_size, C]，然后沿 match_size 维度求平均
+            bag_feature = torch.mean(attn_output.squeeze(0), dim=0, keepdim=True) # [1, C]
+            
             bag_feature_list.append(bag_feature)
+            
         bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
         bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
         bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
