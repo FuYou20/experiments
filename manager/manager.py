@@ -17,7 +17,7 @@ from models import freeze_weight, set_tunable_v, QPMIL_VL, EarlyStopping
 from dataset import get_data_loaders, get_sids
 
 import math
-
+import torch.nn.functional as F
 
 class MRBlock(nn.Module):
     """
@@ -212,9 +212,23 @@ class Manager(object):
             dropout=0.15, 
             r=r_val
         ).to(self.device)
+        self.momentum = 0.9
+        # 加载特征 (建议加上 .to(self.dtype) 保持数据精度一致)
+        loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_1.pt').to(self.device).to(self.dtype)
+        
+        # ==========================================
+        # [新增] 将加载的视觉特征包装为可学习的原型 (Learnable Prototypes)
+        # clone() 确保它在内存中是一个独立的新张量，不干扰原文件加载的缓存
+        # ==========================================
+        loaded_features = F.normalize(loaded_features, p=2, dim=1)
+
+        # 将洗净后的特征包装为可学习参数
+        self.learnable_prototypes = nn.Parameter(loaded_features.clone())
+        
 
         # 2. (可选) 打印出来，就像你打印 key 和 prompt 一样，确认结构
         print('[setup] Context Encoder initialized:\n{}'.format(self.context_encoder))
+        
         # 3. 配置优化器 (这是最关键的一步)
         if cfg['opt_name'] == 'adam':
             # 初始化 key 和 prompt (保持你原有的代码)
@@ -223,7 +237,7 @@ class Manager(object):
             
             # 初始化 Tunable Vector (保持你原有的代码)
             self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
-
+            prototype_lr = cfg['adam_lr'] * 0.1
             # ==========================================
             # [核心修改] 把所有东西塞进参数组列表，并过滤冻结权重
             # ==========================================
@@ -231,6 +245,9 @@ class Manager(object):
                 {'params': self.key},
                 {'params': self.prompt},
                 {'params': self.tunable_v},
+                
+                # [新增] 将你的原型特征加入优化器，使其可以在训练中微调！
+                {'params': [self.learnable_prototypes], 'lr': prototype_lr},
                 
                 # [修改点]：只将 requires_grad 为 True 的参数传给优化器
                 # 这样就能完美避开 MRBlock 里面被冻结的 Geometric Anchor 权重
@@ -244,7 +261,7 @@ class Manager(object):
                 weight_decay=cfg['adam_weight_decay'],
                 eps=cfg['adam_eps']
             )
-            print('[setup] Optimizer created. Including ContextEncoder params.')
+            print('[setup] Optimizer created. Including ContextEncoder params and Learnable Prototypes.')
             
         else:
             raise NotImplementedError('Invalid optimizer')
@@ -254,6 +271,7 @@ class Manager(object):
 
         self.sum_test_acc = 0
         self.test_acc = []
+    
 
     def incre_train(self):
         for dataset_name in self.cfg['dataset_names']:
@@ -276,7 +294,7 @@ class Manager(object):
 
             # model
             set_tunable_v(self.tunable_v, self.cfg['task_num']) # Only the tunable vectors of the current dataset classes are trained.
-            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key, self.prompt, self.tunable_v, self.current_ensemble_classes, self.train_key_frequency,self.context_encoder,self.cross_attention)
+            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key,self.prompt, self.tunable_v,self.learnable_prototypes,self.current_ensemble_classes, self.train_key_frequency,self.context_encoder,self.cross_attention)
             print('[setup] Model construction completed')
 
             # optimizer
@@ -728,12 +746,37 @@ class Manager(object):
         train_cltor['pred'] = {'y': all_gt, 'y_hat': all_pred, 'all_key_frequencies': all_key_frequencies, 'all_feature_dict': all_feature_dict}
 
         return train_cltor
-
+   
+    def get_orthogonal_loss(self,):
+        # 1. 收集并拼接所有的 prompt
+        # self.prompt 是一个 ParameterList，里面每个 tensor 形状为 (1, prompt_length, embedding_dim)
+        # 拼接后形状为 (pool_size, prompt_length, embedding_dim)
+        stacked_prompts = torch.cat([p for p in self.prompt], dim=0)
+        
+        # 2. 展平每个 prompt 得到形状 (pool_size, prompt_length * embedding_dim)
+        pool_size = stacked_prompts.shape[0]
+        flattened_prompts = stacked_prompts.view(pool_size, -1)
+        
+        # 3. 对每个 prompt 向量进行 L2 归一化 (计算余弦相似度需要)
+        normalized_prompts = F.normalize(flattened_prompts, p=2, dim=1)
+        
+        # 4. 计算格拉姆矩阵 (Gram Matrix)，即两两之间的余弦相似度，形状为 (pool_size, pool_size)
+        sim_matrix = torch.matmul(normalized_prompts, normalized_prompts.T)
+        
+        # 5. 构建目标单位矩阵 (对角线为1，非对角线为0)
+        identity = torch.eye(pool_size, device=sim_matrix.device, dtype=sim_matrix.dtype)
+        
+        # 6. 计算正交惩罚 (去掉对角线自身的相似度，只惩罚不同 prompt 之间的相似度)
+        # 使用 Frobenius 范数
+        ortho_loss = torch.norm(sim_matrix - identity, p='fro')
+        
+        return ortho_loss
     def _update_network(self, i_batch, xs, ys, idx_num,coords):
         """
         Update network using one mini-batch data
         """
-        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,coords=coords) # [MB, num_cls]
+        
+        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,momentum=self.momentum,coords=coords) # [MB, num_cls]
 
         # zero gradients buffer
         self.optimizer.zero_grad()
@@ -741,15 +784,21 @@ class Manager(object):
         # classification loss
         bag_label = torch.cat(ys, dim=0).squeeze(-1)  # [MB, ]
         clf_loss = self.loss_function(bag_preds, bag_label)
+        loss_ortho = self.get_orthogonal_loss()
         # total loss
-        total_loss = clf_loss + self.cfg['lambda'] * loss_dict['matching_loss'] + self.cfg['beta'] * loss_dict['class_sim_loss']
-
+        total_loss = clf_loss + self.cfg['lambda'] * loss_ortho + self.cfg['beta'] * loss_dict['class_sim_loss']
+        if clf_loss>0.5: #损失过大学的不好，扩展
+            self.momentum = 0.9
+        else:
+            self.momentum = 0.999 #损失还可以学的不好，保持
+        if clf_loss < 0.1:
+            self.momentum = 0.999999999999
         print(
-            "[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, matching loss = {:.6f}, class similarity loss = {:.6f}".format(
-                i_batch, total_loss.item(), clf_loss.item(), loss_dict['matching_loss'].item(),
+            "[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, loss_ortho = {:.6f}, class similarity loss = {:.6f}".format(
+                i_batch, total_loss.item(), clf_loss.item(), loss_ortho,
                 loss_dict['class_sim_loss'].item()))
         wandb_dict = {'train/total loss': total_loss.item(), 'train/classification loss': clf_loss.item(),
-                      'train/matching loss': loss_dict['matching_loss'].item(),
+                      'train/loss_ortho':loss_ortho,
                       'train/class similarity loss': loss_dict['class_sim_loss'].item()}
         wandb.log(wandb_dict)
 

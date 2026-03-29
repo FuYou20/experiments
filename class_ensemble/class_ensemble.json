@@ -5,24 +5,26 @@
             
             
             "tcga_rcc": {
-                "CCRCC": [
-                    "clear cell renal cell carcinoma",
-                    "renal cell carcinoma, clear cell type",
-                    "renal cell carcinoma of the clear cell type",
-                    "clear cell RCC"
-                ],
-                "PRCC": [
-                    "papillary renal cell carcinoma",
-                    "renal cell carcinoma, papillary type",
-                    "renal cell carcinoma of the papillary type",
-                    "papillary RCC"
-                ],
+                
+    "CCRCC": [
+        "clear cell renal cell carcinoma",
+        "tumor cells with abundant clear cytoplasm and sharply defined cell membranes",
+        "tumor cells arranged in nests or acini separated by a delicate, branching chicken-wire vascular network",
+        "renal tumor tissue showing clear cytoplasm, distinct cell borders, and prominent thin-walled capillary network"
+    ],
+    "PRCC": [
+        "papillary renal cell carcinoma",
+        "tumor cells arranged in true papillary structures with central fibrovascular cores",
+        "papillary tumor structures containing foamy macrophages within the fibrovascular cores",
+        "renal tumor cells forming papillae, with possible presence of psammoma bodies and eosinophilic or pale cytoplasm"
+    ],
     "CHRCC": [
         "chromophobe renal cell carcinoma",
-        "renal cell carcinoma, chromophobe type",
-        "renal cell carcinoma of the chromophobe type",
-        "chromophobe RCC"
+        "large polygonal tumor cells with prominent plant-like cell borders and pale flocculent cytoplasm",
+        "tumor cells showing wrinkled, raisinoid nuclei with distinct perinuclear halos",
+        "solid sheets of large cells with prominent cell membranes, perinuclear clearing, and occasional binucleation"
     ]
+
             },
             "tcga_lung": {
                 "LUAD": [

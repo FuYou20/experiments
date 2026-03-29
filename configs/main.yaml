@@ -1,5 +1,5 @@
 # training setting
-cuda_id: 7 # which gpu to use
+cuda_id: 3 # which gpu to use
 loss_function: cross_entropy # the loss function
 result_dir: results # directory to save results when train
 task_num: 0 # task num
@@ -11,7 +11,7 @@ only_val_loss: False # Whether to use only the loss metric on the validation set
 load_best_ckpt: True # if load best model weight checkpoint after train one task
 
 check_forgetting_process: False # if check forgetting process
-check_key_matching: True # if check key matching frequency
+check_key_matching: False # if check key matching frequency
 print_mb_key_matching: False # if print mini-batch key matching frequency
 check_feature: False # if check the feature distribution of image and text
 
@@ -22,9 +22,10 @@ dataset_label_shift: [0] # The initial labels of the two subtypes of each datase
 dataset_subtype_num: [3] # Number of subtypes in each dataset
 dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset # the root directory of dataset
 path_split: /{}/datasplit/fold_{}.npz # the path of data split
-path_feat: /{}/feats-l1-s256_{}/pt_files # the dir path of feat
+
+path_feat: /{}/tiles-20x-s256_{}/feats-CONCH/pt_files # the dir path of feat
 path_table: /{}/table/{}_path_subtype_x10_processed.csv # the path of table
-path_coords: /data1/chengyinguo/experiments/handle_wsi/CLAM-master/FEATURES_DIRECTORY/h5_files
+path_coords: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-20x-s256_CONCH/patches
 class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
 feat_format: pt # instance features format
 batch_size: 1 # Can only be 1.
@@ -47,7 +48,7 @@ conch_path_feat: CONCH # to fill the path of feat
 # prototype pool (key, prompt) (***Validation set hyperparameter tuning***)
 pool_size: 5 # M: size of prototype pool
 prompt_length: 18 # L_P: length of each prompt
-match_size: 5 # N: size of matching keys
+match_size: 4 # N: size of matching keys
 
 # optimizer
 opt_name: adam # use which optimizer to train the network

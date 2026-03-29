@@ -105,6 +105,7 @@ class WSIClf(Dataset):
             # CLAM 生成的 key 固定为 'coords'
             coords = torch.from_numpy(f['coords'][:]).float()
         # feats = spatial_neighbor_aggregation(feats,coords=coords)
+        
 
         # 4. 修改：返回 4 个值
         return index, feats, label, coords
