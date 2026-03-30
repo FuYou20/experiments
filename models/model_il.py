@@ -48,71 +48,83 @@ def build_2d_sincos_position_embedding(coords, embed_dim=512, temperature=10000.
     return pe
 
 
-def get_top_indices_around_prototypes(X_tensor, prototypes, top_percent=0.008):
+
+
+
+
+def get_top_indices_around_prototypes_plan_b(X_tensor, prototypes, top_percent_array):
     """
-    计算并返回每个原型周围最匹配的 Top% 实例的全局下标。
-    (已去除无监督聚类与画图，仅保留核心的相似度计算与下标提取)
+    方案 B：互斥分配 + 独立 Top-K 提取 (Hard Assignment)
+    支持为每个聚类簇单独设置提取比例 (例如传入 1x4 的数组)。
     
     参数:
-    - X_tensor: WSI 的实例特征张量 (PyTorch Tensor, shape: [N, D])
-    - prototypes: 外部传入的原型张量 (PyTorch Tensor, shape: [K, D])
-    - top_percent: 选取的 Top 比例 (默认为 0.008)
-    
-    返回:
-    - all_top_indices_dict (dict): 每个原型 (key: 0 到 K-1) 对应的 Top 样本在 X_tensor 中的全局下标 (Numpy Array)
+    - X_tensor: [N, D] 实例特征张量
+    - prototypes: [K, D] 原型张量
+    - top_percent_array: 长度为 K 的数组 (List/Tensor/Numpy)，例如 [0.01, 0.02, 0.005, 0.008]
     """
-    # 1. 检查与预处理
-    if not isinstance(X_tensor, torch.Tensor) or not isinstance(prototypes, torch.Tensor):
-        raise TypeError("⚠️ Inputs must be PyTorch Tensors.")
-        
     if X_tensor.dim() > 2:
         X_tensor = X_tensor.reshape(X_tensor.shape[0], -1)
         
     N, D = X_tensor.shape
     K, D_p = prototypes.shape
-    assert D == D_p, f"特征维度 {D} 与原型维度 {D_p} 不匹配！"
     
-    # 2. 实时 L2 归一化 (确保严格的余弦相似度计算)
+    # ==========================================
+    # 1. 动态处理和校验 top_percent_array
+    # ==========================================
+    # 无论传入的是 list 还是 numpy，统一转为 PyTorch Tensor 并放到同一设备上
+    if isinstance(top_percent_array, (list, tuple)):
+        top_percent_array = torch.tensor(top_percent_array, device=X_tensor.device)
+    elif isinstance(top_percent_array, np.ndarray):
+        top_percent_array = torch.from_numpy(top_percent_array).to(X_tensor.device)
+        
+    # .view(-1) 可以无视 1x4 还是 4 的形状，统一拍平为长度为 4 的一维向量
+    top_percent_array = top_percent_array.view(-1) 
+    
+    # 确保设定的比例数量与原型的数量严丝合缝
+    assert top_percent_array.numel() == K, f"设定的比例数量 ({top_percent_array.numel()}) 必须等于原型簇的数量 K ({K})！"
+    # ==========================================
+    
     X_normalized = F.normalize(X_tensor, p=2, dim=-1)
     prototypes_normalized = F.normalize(prototypes, p=2, dim=-1)
     
-    # 3. 计算全局余弦相似度矩阵
-    # sim_matrix 形状: [N, K]
+    # 计算全局相似度 [N, K]
     sim_matrix = torch.mm(X_normalized, prototypes_normalized.t())
     
-    # 4. 提取下标逻辑
+    # Hard Assignment (互斥分配核心)
+    # 找到每个 Patch 最匹配的原型 ID
+    patch_assignments = torch.argmax(sim_matrix, dim=1)
+    
     all_top_indices_dict = {}
     
-    # 获取每个实例最匹配的原型索引 (Hard Assignment)
-    labels = torch.argmax(sim_matrix, dim=-1)
-    
     for k in range(K):
-        # 找到被分配给第 k 个原型的所有实例的全局下标
-        mask = (labels == k)
-        indices = torch.nonzero(mask).squeeze()
+        # 找出分配给当前原型 k 的所有 Patch 的局部索引
+        mask_k = (patch_assignments == k)
+        indices_k = torch.nonzero(mask_k).squeeze(-1) 
         
-        # 处理特殊情况：维度为 0 (只有一个实例) 或 空簇
-        if indices.dim() == 0:
-            indices = indices.unsqueeze(0)
-        if indices.numel() == 0: 
-            all_top_indices_dict[k] = [] # 空簇返回空列表
+        if len(indices_k) == 0:
+            # 如果极端情况下这个原型没有抢到任何 Patch
+            all_top_indices_dict[k] = np.array([], dtype=np.int64)
             continue
             
-        # 提取该簇内实例对第 k 个原型的相似度得分
-        cos_sims = sim_matrix[indices, k]
+        # 获取这些候选 Patch 对当前原型的相似度得分
+        sim_scores_k = sim_matrix[indices_k, k]
         
-        # 确定要保留的数量 (至少保留 1 个)
-        num_top = max(1, int(indices.numel() * top_percent))
+        # ==========================================
+        # 2. 计算当前簇专属的提取数量
+        # ==========================================
+        current_percent = top_percent_array[k].item() # 取出第 k 个簇的专属比例
+        num_top_k = max(1, int(N * current_percent))  # 基于当前比例计算数量
         
-        # 对得分进行降序排序
-        sorted_sim, sorted_indices = torch.sort(cos_sims, descending=True)
+        # 动态调整：如果分给这个簇的候选 Patch 数量不足 num_top_k，就全拿
+        actual_k = min(num_top_k, len(indices_k))
+        # ==========================================
         
-        # 截取 Top 的相对下标，并映射回全局下标
-        top_k_rel_indices = sorted_indices[:num_top]
-        top_k_global_indices = indices[top_k_rel_indices]
+        # 在专属领地内取 Top-K
+        _, local_top_idx = torch.topk(sim_scores_k, k=actual_k, largest=True, sorted=False)
         
-        # 存入字典 (转为 numpy 数组以便后续索引或存储)
-        all_top_indices_dict[k] = top_k_global_indices.cpu().numpy()
+        # 将局部索引映射回全局索引
+        global_top_idx = indices_k[local_top_idx]
+        all_top_indices_dict[k] = global_top_idx.cpu().numpy()
         
     return all_top_indices_dict
 def gpu_clustering_core_centroid_auto_cosine(X_tensor, min_k=4, max_k=5, top_percent=0.008, text_centroids=None):
@@ -1734,9 +1746,9 @@ class QPMIL_VL(nn.Module):
 
     #     return bag_feature
     
+        
     
-    
-    def _get_bag_feature(self, x_list, indices, mini_batch,momentum=0.9,coords=None):
+    def _get_bag_feature(self, x_list, indices, mini_batch, momentum=0.9, coords=None):
         """
         Prototype-guided Aggregation
         Adapted from TOP: https://github.com/miccaiif/TOP
@@ -1752,119 +1764,152 @@ class QPMIL_VL(nn.Module):
         prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
         
         bag_feature_list = []
+        
+        # ========================================================
+        # [新增]：初始化动态采样比例数组 (如果尚未初始化)
+        # ========================================================
+        if not hasattr(self, 'cluster_c_array'):
+            self.cluster_c_array = [0.15, 0.15, 0.15, 0.15] # 初始均分
+            
+        # 动态更新超参数设定
+        total_budget = 0.80    # 4个簇总共提取 60% 的 WSI
+        min_c = 0.02           # 保底机制：绝对不能少于 5%
+        dynamic_budget = total_budget - (4 * min_c) # 剩下 40% 预算按贡献瓜分
+        ema_momentum = 0.9     # 平滑更新动量
+        
         for i, x in enumerate(x_list):
            
             # 只需要高判别区域内的特征
             x = x.squeeze()
             x_norm = x / x.norm(dim=-1, keepdim=True)
-            c = coords[i].squeeze().to(x.device) # [修改点] 强制将坐标移动到与特征 x 相同的 GPU 上
             
-            all_top_indices = get_top_indices_around_prototypes(
-                X_tensor=x_norm, top_percent=0.01, prototypes=self.learnable_prototypes
+            # 传入动态更新的 top_percent_array
+            all_top_indices = get_top_indices_around_prototypes_plan_b(
+                X_tensor=x_norm, prototypes=self.learnable_prototypes, top_percent_array=self.cluster_c_array
             )
 
-            
             result_dict = {}
             for cluster_id, val in all_top_indices.items():
-                # [修改点]：使用 torch.as_tensor 转换为 Tensor，并指定设备为 x.device
                 result_dict[cluster_id] = torch.as_tensor(val, device=x.device)
             
-         
-            target_clusters = [1,3]
+            target_clusters = [0,1,2,3]
             transformed_features_list = [] # 用于存放各个簇经过 Transformer 后的特征
+            cluster_lengths = {} 
+            cluster_order = []
 
             for cid in target_clusters:
-                # ========================================================
-                # [核心修改]：增加 .numel() > 0 校验，确保这个簇里真的有提取到 Patch
-                # ========================================================
                 if cid in result_dict and result_dict[cid].numel() > 0:
                     # 1. 提取当前簇的特征
                     cluster_indices = result_dict[cid].long()
                     cluster_features = x[cluster_indices]  # [N_cid, 512]
                     
-                    # 3. 提取当前簇对应的真实物理坐标
-                    cluster_coords = c[cluster_indices]    # [N_cid, 2]
-                    
-                    # 4. 生成 2D 位置编码
-                    pe = build_2d_sincos_position_embedding(
-                        cluster_coords, 
-                        embed_dim=x.shape[-1] # 512
-                    ).to(x.device)
-                    
-                    # 5. 将位置信息注入特征 (直接相加)
-                    cluster_features_with_pe = cluster_features + pe 
+                    cluster_features_with_pe = cluster_features
                     
                     # 6. 扩充 Batch 维度送入 Transformer
                     transformer_input = cluster_features_with_pe.unsqueeze(0) # [1, N_cid, 512]
                     
                     # 7. 独立送入 Transformer
                     cluster_output = self.context_encoder(transformer_input) # [1, N_cid, 512]
+                    out_feat = cluster_output.squeeze(0)
                     
                     # 8. 剥离 Batch 维度并收集
-                    transformed_features_list.append(cluster_output.squeeze(0)) # [N_cid, 512]
+                    transformed_features_list.append(out_feat) # [N_cid, 512]
+                    
+                    # 记录当前簇的 ID 和它的 Patch 数量
+                    cluster_lengths[cid] = out_feat.size(0)
+                    cluster_order.append(cid)
                 else:
-                    # 打印一下哪些切片缺失了目标结构，这在排查数据分布时很有用
                     print(f"⚠️ Warning: Cluster {cid} is empty in this WSI. Skipping...")
 
             # 5. 将处理好的各簇特征拼接成一个大的 Tensor
             if len(transformed_features_list) > 0:
-                # 拼接成一个统一的 2D Tensor
-                # 比如 [N0, 512] + [N2, 512] + [N3, 512] -> [N_total, 512]
                 output_features = torch.cat(transformed_features_list, dim=0) 
             else:
-                # 极端后备方案：如果全都没找到，直接拿原图特征过一遍防止报错
                 output_features = self.context_encoder(x.unsqueeze(0)).squeeze(0)
 
-            # ==========================================
-            # 后面的代码保持完全不变，无缝衔接！
-            # output_features 现在的 shape 是 [N_total, C]
-            # ==========================================
             # 1. 扩充 Batch 维度以适应 batch_first=True 的输入要求
-            # Query (原型): [1, match_size, C]
             Q = prototype_features[i].unsqueeze(0) 
-            
-            # Key & Value (筛选后的 Patch 特征): [1, N_total, C]
             K_V = output_features.unsqueeze(0)
             
-            # 2. 抛入标准的交叉注意力模块
-            # attn_output shape: [1, match_size, C]
-            # attn_weights shape: [1, match_size, N_total] (包含了每个原型对每个 Patch 的注意力分数)
-            # 1. 执行 Cross-Attention
+            # 2. 执行 Cross-Attention
             attn_output, attn_weights = self.cross_attention(
                 query=Q,
                 key=K_V,
                 value=K_V
             )
 
-            # 剥离 Batch 维度
-            # attn_output 形状: [match_size, C]
-            # attn_weights 形状: [match_size, num_keys] (假设 batch_first 且去掉了 batch 维)
             out_features = attn_output.squeeze(0) 
             weights = attn_weights.squeeze(0)
+            
+            prototype_cluster_preference = {} 
+            start_idx = 0
+            
+            for cid in cluster_order:
+                length = cluster_lengths[cid]
+                end_idx = start_idx + length
+                
+                # 截取属于当前簇的注意力权重
+                cluster_attn = weights[:, start_idx:end_idx]
+                
+                # 计算得分
+                cluster_score = cluster_attn.sum(dim=-1) # [match_size]
+                
+                prototype_cluster_preference[cid] = cluster_score
+                start_idx = end_idx
+                
+            # ========================================================
+            # [新增]：动态比例更新与打印
+            # ========================================================
+            if i == 0:
+                print("\n" + "="*50)
+                print("🔄 [动态分配] 更新后的各簇提取比例 (top_percent):")
+                
+            for cid in target_clusters:
+                # 获取当前图对这个簇的注意力占比
+                if cid in prototype_cluster_preference:
+                    obs_ratio = prototype_cluster_preference[cid].mean().item()
+                else:
+                    obs_ratio = 0.0
+                    
+                # 目标比例 = 保底值 + (动态预算 * 注意力反馈占比)
+                target_c = min_c + (dynamic_budget * obs_ratio)
+                
+                # EMA 平滑更新
+                old_c = self.cluster_c_array[cid]
+                new_c = (ema_momentum * old_c) + ((1.0 - ema_momentum) * target_c)
+                self.cluster_c_array[cid] = new_c
+                
+                # 仅打印 i=0 时的最新比例
+                if i == 0:
+                    print(f" -> 簇 {cid}: {new_c * 100:>5.2f}%")
+                    
+            if i == 0:
+                print("="*50 + "\n")
+            # ========================================================
 
             # 2. 计算每个 Patch 的重要性得分
-            # 如果你有多个 Key (比如 5 个原型)，你可以取平均或者取最大值作为该 Patch 的综合重要性
             patch_scores = torch.mean(weights, dim=-1) # 形状: [match_size]
 
-            # 3. 动态确定 K 值 (不够 1000 就取全量)
+            # 3. 动态确定 K 值
             N = out_features.size(0)
-            K =  N
+            K = N
 
             # 4. 获取 Top-K 的索引
-            # topk_values 形状: [K], topk_indices 形状: [K]
             topk_values, topk_indices = torch.topk(patch_scores, k=K, dim=0)
 
-            # 5. 利用索引去 attn_output 中提取对应的特征
+            # 5. 利用索引提取对应的特征
             topk_features = out_features[topk_indices] # 形状: [K, C]
 
             # 6. 聚合为 WSI 级别的 Bag Feature
             bag_feature = torch.mean(topk_features, dim=0, keepdim=True) # 形状: [1, C]
             bag_feature_list.append(bag_feature)
+            
+        # 整合 Batch 特征
         bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
         bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
         bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
 
-        return bag_feature
+        return bag_feature, prototype_features
 
     def _compute_class_sim_loss(self, enhanced_class_feature): # class similarity loss
         features = enhanced_class_feature[0]
@@ -1874,6 +1919,76 @@ class QPMIL_VL(nn.Module):
         class_sim_loss = cos_sim[~torch.eye(n_cls, dtype=torch.bool, device=self.device)].mean()
 
         return class_sim_loss
+    def compute_prototype_separation_loss(self,prototypes, eval,use_l2=True):
+            if eval:
+                return None 
+        
+            # 1. 在特征维度 (D) 上进行 L2 归一化
+            p_norm = F.normalize(prototypes, p=2, dim=-1)
+
+            # 2. 计算余弦相似度矩阵，并生成对角线掩码（忽略自己和自己的相似度）
+            if p_norm.dim() == 2:
+                # [K, K]
+                sim_matrix = torch.mm(p_norm, p_norm.t())
+                mask = torch.eye(sim_matrix.size(0), device=sim_matrix.device).bool()
+            elif p_norm.dim() == 3:
+                # [Batch, K, K]
+                sim_matrix = torch.bmm(p_norm, p_norm.transpose(1, 2))
+                mask = torch.eye(sim_matrix.size(1), device=sim_matrix.device).bool()
+                mask = mask.unsqueeze(0).expand(sim_matrix.size(0), -1, -1)
+            else:
+                raise ValueError("Prototypes tensor must be 2D or 3D.")
+
+            # 3. 提取非对角线元素（即不同原型之间的相似度）
+            off_diag_sim = sim_matrix[~mask]
+
+            # 4. 计算损失：惩罚非零的余弦相似度
+            if use_l2:
+                loss = torch.mean(off_diag_sim ** 2)
+            else:
+                loss = torch.mean(torch.abs(off_diag_sim))
+
+            return loss
+
+    def get_orthogonal_loss(self,prototype_features,eval):
+        """
+        计算原型特征的批量正交损失
+        :param prototype_features: Tensor, 形状为 [mini_batch, match_size, 512]
+        :return: scalar loss
+        """
+        if eval:
+            return None
+        B, M, D = prototype_features.shape
+
+        # 1. 在特征维度 (dim=2) 上进行 L2 归一化
+        # 这样计算出的点积才等价于余弦相似度
+        normalized_features = F.normalize(prototype_features, p=2, dim=2)
+
+        # 2. 计算每个 batch 样本内部的 Gram 矩阵 (相似度矩阵)
+        # normalized_features: [B, M, D]
+        # normalized_features.transpose(1, 2): [B, D, M]
+        # 使用 bmm 后 sim_matrix 形状为: [B, M, M]
+        sim_matrix = torch.bmm(normalized_features, normalized_features.transpose(1, 2))
+
+        # 3. 构建目标单位矩阵 [M, M]
+        identity = torch.eye(M, device=prototype_features.device, dtype=prototype_features.dtype)
+        
+        # 利用广播机制 (Broadcasting)，将 identity 扩展以匹配 [B, M, M]
+        # PyTorch 在计算 sim_matrix - identity 时会自动将 [M, M] 广播到每个 Batch 上
+        
+        # 4. 计算正交惩罚
+        diff = sim_matrix - identity
+        
+        # 【标准 Frobenius 范数写法】:
+        # 先计算每个 M x M 矩阵的 Frobenius 范数，再对 Batch 求平均
+        # 加上 1e-8 是为了防止全 0 矩阵在求导时产生 NaN (梯度爆炸)
+        ortho_loss = torch.sqrt((diff ** 2).sum(dim=(1, 2)) + 1e-8).mean()
+
+        # 【推荐替代写法 (均方误差 MSE)】:
+        # 在实际深度学习训练中，直接使用均方误差通常梯度更平滑，且不需要开平方
+        # ortho_loss = (diff ** 2).mean()
+
+        return ortho_loss
 
     def forward(self, x_list, coords=None,eval=False,momentum = 0.99999999999):
         """
@@ -1944,7 +2059,7 @@ class QPMIL_VL(nn.Module):
 
         # Vision Branch (QPMIL)
         indices, matching_loss = self._query_prototype_pool(x_list, mini_batch,eval) # Prototype Pool [MB, match_size]
-        bag_feature = self._get_bag_feature(x_list, indices, mini_batch,momentum,coords=coords) # Prototype-guided Aggregation  [MB, 1, C]
+        bag_feature,prototype_features = self._get_bag_feature(x_list, indices, mini_batch,momentum,coords=coords) # Prototype-guided Aggregation  [MB, 1, C]
 
         # Language Branch (CFE)
         enhanced_class_feature = self.tunable_v_learner(self.prompt_learner.class_ensemble_feature) # Tunable Vector [num_cls, C]
@@ -1960,10 +2075,13 @@ class QPMIL_VL(nn.Module):
         else: # train
             # class similarity loss
             class_sim_loss = self._compute_class_sim_loss(enhanced_class_feature)
-            matching_loss = matching_loss * 0.0
+            orthogonal_loss = self.get_orthogonal_loss(prototype_features,eval)
+            prototype_separation_loss = self.compute_prototype_separation_loss(self.learnable_prototypes,eval=eval)
+            
             loss_dict = {
-                'matching_loss': matching_loss.float(),
-                'class_sim_loss': class_sim_loss.float()
+                'orthogonal_loss': orthogonal_loss.float(),
+                'class_sim_loss': class_sim_loss.float(),
+                'prototype_separation_loss': prototype_separation_loss.float(),
             }
 
             feature_dict = {

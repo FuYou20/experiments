@@ -17,15 +17,15 @@ check_feature: False # if check the feature distribution of image and text
 
 
 # dataset
-dataset_names: [tcga_rcc] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
+dataset_names: [tcga_lung] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
 dataset_label_shift: [0] # The initial labels of the two subtypes of each dataset are 0 and 1.
-dataset_subtype_num: [3] # Number of subtypes in each dataset
+dataset_subtype_num: [2] # Number of subtypes in each dataset
 dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset # the root directory of dataset
 path_split: /{}/datasplit/fold_{}.npz # the path of data split
 
-path_feat: /{}/tiles-20x-s256_{}/feats-CONCH/pt_files # the dir path of feat
+path_feat: /{}/feats-l1-s256_{}/pt_files # the dir path of feat
 path_table: /{}/table/{}_path_subtype_x10_processed.csv # the path of table
-path_coords: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-20x-s256_CONCH/patches
+path_coords: /data1/chengyinguo/experiments/handle_wsi/CLAM-master/RESULTS_DIRECTORY/lung/patches
 class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
 feat_format: pt # instance features format
 batch_size: 1 # Can only be 1.
@@ -37,8 +37,9 @@ total_fold: 10 # total fold number
 base_model_arch: CONCH # base model's architecture [CONCH, ]
 csm_logit_scale: 100 # Cosine similarity matrix logit scale (set default in TOP: https://github.com/miccaiif/TOP)
 alpha: 0.5 # the amplitude factor of tunable vector (set default in TaskRes: https://github.com/geekyutao/TaskRes)
-lambda: 0 # the weight of matching loss (set default value)
-beta: 0.5 # the weight of class similarity loss (set default value)
+lambda: 0.1 # the weight of matching loss (set default value)
+beta: 0.1 # the weight of class similarity loss (set default value)
+gamma: 0.1 # the weight of distillation loss (set default value)
 max_norm: 1 # gradient norm (if None, no clipping)
 
 # CONCH
@@ -53,9 +54,9 @@ match_size: 4 # N: size of matching keys
 # optimizer
 opt_name: adam # use which optimizer to train the network
 
-adam_lr: 0.0005 # adam learning rate
+adam_lr: 0.001 # adam learning rate
 adam_eps: 0.00000001 # adam eps
-adam_weight_decay: 0.001 # adam weight decay  权重衰减系数，也就是 L2 正则化的强度
+adam_weight_decay: 0.0005 # adam weight decay  权重衰减系数，也就是 L2 正则化的强度
 
 # lr_scheduler
 lrs_name: ReduceLROnPlateau # the name of lr scheduler

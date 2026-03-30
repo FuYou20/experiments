@@ -214,16 +214,13 @@ class Manager(object):
         ).to(self.device)
         self.momentum = 0.9
         # 加载特征 (建议加上 .to(self.dtype) 保持数据精度一致)
-        loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_1.pt').to(self.device).to(self.dtype)
+        loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_2.pt').to(self.device).to(self.dtype)
         
-        # ==========================================
-        # [新增] 将加载的视觉特征包装为可学习的原型 (Learnable Prototypes)
-        # clone() 确保它在内存中是一个独立的新张量，不干扰原文件加载的缓存
-        # ==========================================
-        loaded_features = F.normalize(loaded_features, p=2, dim=1)
+       
+       
 
-        # 将洗净后的特征包装为可学习参数
-        self.learnable_prototypes = nn.Parameter(loaded_features.clone())
+        
+        self.learnable_prototypes = None
         
 
         # 2. (可选) 打印出来，就像你打印 key 和 prompt 一样，确认结构
@@ -234,7 +231,9 @@ class Manager(object):
             # 初始化 key 和 prompt (保持你原有的代码)
             self.key = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, self.feature_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
             self.prompt = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, cfg['prompt_length'], self.embedding_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
-            
+            self.learnable_prototypes = nn.Parameter(
+    0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
+)
             # 初始化 Tunable Vector (保持你原有的代码)
             self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
             prototype_lr = cfg['adam_lr'] * 0.1
@@ -244,10 +243,10 @@ class Manager(object):
             param_groups = [
                 {'params': self.key},
                 {'params': self.prompt},
-                {'params': self.tunable_v},
+                {'params': self.tunable_v,'lr':cfg['adam_lr'] },
                 
                 # [新增] 将你的原型特征加入优化器，使其可以在训练中微调！
-                {'params': [self.learnable_prototypes], 'lr': prototype_lr},
+                {'params':self.learnable_prototypes},
                 
                 # [修改点]：只将 requires_grad 为 True 的参数传给优化器
                 # 这样就能完美避开 MRBlock 里面被冻结的 Geometric Anchor 权重
@@ -271,9 +270,21 @@ class Manager(object):
 
         self.sum_test_acc = 0
         self.test_acc = []
+    def count_trainable_parameters(self,optimizer):
+        total_params = 0
+        print("\n" + "="*50)
+        print("🔥 Trainable Parameter Breakdown:")
+        for i, param_group in enumerate(optimizer.param_groups):
+            group_params = sum(p.numel() for p in param_group['params'] if p.requires_grad)
+            total_params += group_params
+            print(f"Group {i} params: {group_params:,}")
+            
+        print("-" * 50)
+        print(f"Total Trainable Parameters: {total_params:,} ({total_params / 1e6:.2f} M)")
+        print("="*50 + "\n")
     
-
     def incre_train(self):
+        self.count_trainable_parameters(self.optimizer)
         for dataset_name in self.cfg['dataset_names']:
             self.cfg['task_num'] += 1
             print('[train] Task: {}, Dataset: {}'.format(self.cfg['task_num'], dataset_name))
@@ -777,28 +788,26 @@ class Manager(object):
         """
         
         bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,momentum=self.momentum,coords=coords) # [MB, num_cls]
-
+  
         # zero gradients buffer
         self.optimizer.zero_grad()
 
         # classification loss
         bag_label = torch.cat(ys, dim=0).squeeze(-1)  # [MB, ]
         clf_loss = self.loss_function(bag_preds, bag_label)
-        loss_ortho = self.get_orthogonal_loss()
         # total loss
-        total_loss = clf_loss + self.cfg['lambda'] * loss_ortho + self.cfg['beta'] * loss_dict['class_sim_loss']
+        total_loss = clf_loss + self.cfg['lambda'] * loss_dict['orthogonal_loss'] + self.cfg['beta'] * loss_dict['class_sim_loss'] + self.cfg['gamma'] * loss_dict['prototype_separation_loss']
         if clf_loss>0.5: #损失过大学的不好，扩展
             self.momentum = 0.9
         else:
             self.momentum = 0.999 #损失还可以学的不好，保持
         if clf_loss < 0.1:
             self.momentum = 0.999999999999
-        print(
-            "[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, loss_ortho = {:.6f}, class similarity loss = {:.6f}".format(
-                i_batch, total_loss.item(), clf_loss.item(), loss_ortho,
-                loss_dict['class_sim_loss'].item()))
+        print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, orthogonal_loss = {:.6f}, class similarity loss = {:.6f}, prototype_separation_loss = {:.6f}".format(
+                i_batch, total_loss.item(), clf_loss.item(), loss_dict['orthogonal_loss'].item()
+                ,loss_dict['class_sim_loss'].item(),loss_dict['prototype_separation_loss'].item()))
         wandb_dict = {'train/total loss': total_loss.item(), 'train/classification loss': clf_loss.item(),
-                      'train/loss_ortho':loss_ortho,
+                      'train/loss_ortho':loss_dict['orthogonal_loss'].item(),
                       'train/class similarity loss': loss_dict['class_sim_loss'].item()}
         wandb.log(wandb_dict)
 
