@@ -48,10 +48,6 @@ def build_2d_sincos_position_embedding(coords, embed_dim=512, temperature=10000.
     return pe
 
 
-
-
-
-
 def get_top_indices_around_prototypes_plan_b(X_tensor, prototypes, top_percent_array):
     """
     方案 B：互斥分配 + 独立 Top-K 提取 (Hard Assignment)
@@ -123,6 +119,94 @@ def get_top_indices_around_prototypes_plan_b(X_tensor, prototypes, top_percent_a
         _, local_top_idx = torch.topk(sim_scores_k, k=actual_k, largest=True, sorted=False)
         
         # 将局部索引映射回全局索引
+        global_top_idx = indices_k[local_top_idx]
+        all_top_indices_dict[k] = global_top_idx.cpu().numpy()
+        
+    return all_top_indices_dict
+
+
+
+def get_top_indices_around_prototypes_sinkhorn(X_tensor, prototypes, top_percent_array, eps=0.05, iterations=3):
+    """
+    方案 Sinkhorn：基于最优传输的互斥分配 + 独立 Top-K 提取
+    
+    参数:
+    - X_tensor: [N, D] 实例特征
+    - prototypes: [K, D] 原型
+    - top_percent_array: [K] 设定的每个簇的提取比例
+    - eps: Sinkhorn 熵正则化系数 (越小越接近硬分配，越大越平滑)
+    - iterations: Sinkhorn 迭代次数 (通常 3-10 次即可收敛)
+    """
+    if X_tensor.dim() > 2:
+        X_tensor = X_tensor.reshape(X_tensor.shape[0], -1)
+    
+    N, D = X_tensor.shape
+    K, _ = prototypes.shape
+
+    # 1. 处理 top_percent_array 并计算目标边际分布 (Target Marginals)
+    if isinstance(top_percent_array, (list, tuple)):
+        top_percent_array = torch.tensor(top_percent_array, device=X_tensor.device)
+    elif isinstance(top_percent_array, np.ndarray):
+        top_percent_array = torch.from_numpy(top_percent_array).to(X_tensor.device).float()
+    
+    top_percent_array = top_percent_array.view(-1)
+    
+    # 每个原型期望占据的权重比例 (作为列边际分布)
+    # 我们希望列之和等于 top_percent_array 占总提取比例的分配
+    target_c = top_percent_array / top_percent_array.sum() 
+
+    # 2. 计算余弦相似度矩阵 [N, K]
+    X_normalized = F.normalize(X_tensor, p=2, dim=-1)
+    prototypes_normalized = F.normalize(prototypes, p=2, dim=-1)
+    sim_matrix = torch.mm(X_normalized, prototypes_normalized.t()) # 范围 [-1, 1]
+
+    # 3. Sinkhorn-Knopp 迭代
+    # 将相似度转化为“指派代价”的指数形式
+    # Q 是传输矩阵，初始为 exp(sim/eps)
+    Q = torch.exp(sim_matrix / eps).t() # 转置为 [K, N] 方便处理计算
+    sum_Q = torch.sum(Q)
+    Q /= sum_Q
+
+    for _ in range(iterations):
+        # 行归一化 (强制满足每个原型的目标比例)
+        sum_rows = torch.sum(Q, dim=1, keepdim=True)
+        Q /= sum_rows
+        Q *= target_c.view(-1, 1)
+
+        # 列归一化 (强制每个 Patch 的总权重相等)
+        sum_cols = torch.sum(Q, dim=0, keepdim=True)
+        Q /= sum_cols
+        Q /= N # 每个 Patch 分配 1/N 的权重
+
+    # 此时 Q 的形状是 [K, N]，表示每个 Patch 分配给每个簇的“优化后得分”
+    # 我们将其转回 [N, K]
+    Q = Q.t() 
+
+    # 4. 基于 Sinkhorn 结果进行硬分配
+    # 尽管 Sinkhorn 是软分配，但在提取索引时，我们通常取概率最大的那个
+    patch_assignments = torch.argmax(Q, dim=1)
+    
+    all_top_indices_dict = {}
+
+    for k in range(K):
+        # 找出经过 Sinkhorn 优化后归属于原型 k 的 Patch
+        mask_k = (patch_assignments == k)
+        indices_k = torch.nonzero(mask_k).squeeze(-1)
+        
+        if len(indices_k) == 0:
+            all_top_indices_dict[k] = np.array([], dtype=np.int64)
+            continue
+
+        # 在该簇领地内，根据 Sinkhorn 得分 Q 取 Top-K
+        # 注意：这里用 Q[indices_k, k] 而不是原始 sim_matrix，因为 Q 包含了全局分布的优化
+        val_k = Q[indices_k, k]
+        
+        current_percent = top_percent_array[k].item()
+        num_top_k = max(1, int(N * current_percent))
+        actual_k = min(num_top_k, len(indices_k))
+
+        _, local_top_idx = torch.topk(val_k, k=actual_k, largest=True, sorted=False)
+        
         global_top_idx = indices_k[local_top_idx]
         all_top_indices_dict[k] = global_top_idx.cpu().numpy()
         
@@ -1769,12 +1853,12 @@ class QPMIL_VL(nn.Module):
         # [新增]：初始化动态采样比例数组 (如果尚未初始化)
         # ========================================================
         if not hasattr(self, 'cluster_c_array'):
-            self.cluster_c_array = [0.15, 0.15, 0.15, 0.15] # 初始均分
+            self.cluster_c_array = [0.1, 0.1,0.1,0.1,0.1,0.1,0.1,0.1] # 初始均分
             
         # 动态更新超参数设定
-        total_budget = 0.80    # 4个簇总共提取 60% 的 WSI
-        min_c = 0.02           # 保底机制：绝对不能少于 5%
-        dynamic_budget = total_budget - (4 * min_c) # 剩下 40% 预算按贡献瓜分
+        total_budget = 0.90    # 4个簇总共提取 60% 的 WSI
+        min_c = 0.03           # 保底机制：绝对不能少于 5%
+        dynamic_budget = total_budget - (8 * min_c) # 剩下 40% 预算按贡献瓜分
         ema_momentum = 0.9     # 平滑更新动量
         
         for i, x in enumerate(x_list):
@@ -1782,6 +1866,9 @@ class QPMIL_VL(nn.Module):
             # 只需要高判别区域内的特征
             x = x.squeeze()
             x_norm = x / x.norm(dim=-1, keepdim=True)
+            c = coords[i].squeeze().to(x.device) # [修改点] 强制将坐标移动到与特征 x 相同的 GPU 上
+             
+
             
             # 传入动态更新的 top_percent_array
             all_top_indices = get_top_indices_around_prototypes_plan_b(
@@ -1792,7 +1879,7 @@ class QPMIL_VL(nn.Module):
             for cluster_id, val in all_top_indices.items():
                 result_dict[cluster_id] = torch.as_tensor(val, device=x.device)
             
-            target_clusters = [0,1,2,3]
+            target_clusters = [0,1,2,3,4,5,6,7]
             transformed_features_list = [] # 用于存放各个簇经过 Transformer 后的特征
             cluster_lengths = {} 
             cluster_order = []
@@ -1802,8 +1889,19 @@ class QPMIL_VL(nn.Module):
                     # 1. 提取当前簇的特征
                     cluster_indices = result_dict[cid].long()
                     cluster_features = x[cluster_indices]  # [N_cid, 512]
+                    # 3. 提取当前簇对应的真实物理坐标
+                    cluster_coords = c[cluster_indices]    # [N_cid, 2]
+                            
+                            # 4. 生成 2D 位置编码
+                    pe = build_2d_sincos_position_embedding(
+                                cluster_coords, 
+                                embed_dim=x.shape[-1] # 512
+                            ).to(x.device)
+                            
+                            # 5. 将位置信息注入特征 (直接相加)
+                    cluster_features_with_pe = cluster_features + pe 
                     
-                    cluster_features_with_pe = cluster_features
+                   
                     
                     # 6. 扩充 Batch 维度送入 Transformer
                     transformer_input = cluster_features_with_pe.unsqueeze(0) # [1, N_cid, 512]
@@ -1881,8 +1979,8 @@ class QPMIL_VL(nn.Module):
                 
                 # 仅打印 i=0 时的最新比例
                 if i == 0:
-                    print(f" -> 簇 {cid}: {new_c * 100:>5.2f}%")
-                    
+                    print(f" -> 簇 {cid} : {new_c * 100:>5.2f}%")
+                    print(new_c * len(x))
             if i == 0:
                 print("="*50 + "\n")
             # ========================================================

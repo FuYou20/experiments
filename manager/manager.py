@@ -16,73 +16,152 @@ from models.conch import create_model_from_pretrained
 from models import freeze_weight, set_tunable_v, QPMIL_VL, EarlyStopping
 from dataset import get_data_loaders, get_sids
 
-import math
+import torch
+import torch.nn as nn
 import torch.nn.functional as F
+import math
 
+# ==========================================
+# 1. 基础单元：Manifold Residual Block
+# ==========================================
 class MRBlock(nn.Module):
     """
-    Manifold Residual Block (MR Block)
-    用于替换 MIL 模型内部的 nn.Linear 层，缓解过拟合，保护特征的流形几何结构。
+    流形残差块：通过固定随机投影(Anchor)保护几何结构，
+    通过可训练的低秩路径(LRP)适应特定任务。
     """
     def __init__(self, in_features, out_features, r=64, bias=True):
-        """
-        参数:
-            in_features: 输入特征维度 (对应论文中的 d_0)
-            out_features: 输出特征维度 (对应论文中的 d_1)
-            r: 低秩路径的秩 (论文附录 G.2 建议默认为 64)
-            bias: 是否包含偏置 (为了完美兼容标准的 nn.Linear)
-        """
         super().__init__()
-        self.in_features = in_features
-        self.out_features = out_features
         self.r = r
         
-        # ==========================================
-        # 路径 A: 几何锚点 (Geometric Anchor) - 对应矩阵 B
-        # ==========================================
+        # 路径 A: 几何锚点 (冻结)
         self.anchor = nn.Linear(in_features, out_features, bias=False)
-        # 论文消融实验 (Table 5/11) 表明，Kaiming Uniform 配合 sqrt(5) 效果最稳健
         nn.init.kaiming_uniform_(self.anchor.weight, a=math.sqrt(5))
-        # 核心操作：冻结该路径，不参与梯度更新！
         self.anchor.weight.requires_grad = False 
         
-        # ==========================================
-        # 路径 B: 低秩残差路径 (Low-rank Residual Path, LRP)
-        # ==========================================
-        # 1. 降维投影 (对应矩阵 W2)
-        self.w2 = nn.Linear(in_features, r, bias=False)
-        nn.init.kaiming_uniform_(self.w2.weight, a=math.sqrt(5))
-        
-        # 2. 激活函数
+        # 路径 B: 低秩残差路径 (可训练)
+        self.w2 = nn.Linear(in_features, r, bias=False)  # 降维
         self.act = nn.GELU()
+        self.w1 = nn.Linear(r, out_features, bias=False) # 升维
         
-        # 3. 升维投影 (对应矩阵 W1)
-        self.w1 = nn.Linear(r, out_features, bias=False)
-        # 核心操作：初始化为 0。确保训练的第 0 步，LRP 路径输出为 0，模型等同于随机投影
+        # 初始化 w1 为零，确保起始状态模型等同于随机投影
         nn.init.zeros_(self.w1.weight)
         
-        # 可选的偏置项 (为了完美替换普通 Linear)
-        if bias:
-            self.bias = nn.Parameter(torch.zeros(out_features))
-        else:
-            self.register_parameter('bias', None)
+        self.bias = nn.Parameter(torch.zeros(out_features)) if bias else None
 
     def forward(self, x):
-        # 1. 计算固定几何映射 (保持原始特征流形结构)
         path_a = self.anchor(x)
-        
-        # 2. 计算任务特定的低秩残差适应
         path_b = self.w1(self.act(self.w2(x)))
-        
-        # 3. 合并两条路径
         out = path_a + path_b
-        
-        # 4. 加上偏置（如果有）
-        if self.bias is not None:
-            out = out + self.bias
-            
-        return out
+        return out + self.bias if self.bias is not None else out
 
+
+# ==========================================
+# 2. 核心算子：MR + Nystrom Attention
+# ==========================================
+class MR_NystromAttention(nn.Module):
+    """
+    结合了流形保护(MR)与线性复杂度近似(Nystrom)的注意力机制。
+    适用于超长序列（如 MIL 中的大 Bag）。
+    """
+    def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64, num_landmarks=64):
+        super().__init__()
+        self.head_dim = embed_dim // num_heads
+        self.num_heads = num_heads
+        self.num_landmarks = num_landmarks
+        
+        # 使用 MRBlock 进行投影
+        self.q_proj = MRBlock(embed_dim, embed_dim, r=r)
+        self.k_proj = MRBlock(embed_dim, embed_dim, r=r)
+        self.v_proj = MRBlock(embed_dim, embed_dim, r=r)
+        self.out_proj = MRBlock(embed_dim, embed_dim, r=r)
+        
+        self.dropout = nn.Dropout(dropout)
+
+    def iterative_inv(self, mat, n_iter=6):
+        """ 迭代法计算矩阵逆的近似 """
+        I = torch.eye(mat.size(-1), device=mat.device)
+        V = mat.transpose(-2, -1) / (torch.norm(mat, p=1) * torch.norm(mat, p=float('inf')))
+        for _ in range(n_iter):
+            V = 2 * V - V @ mat @ V
+        return V
+
+    def forward(self, query, key, value):
+        B, L, D = query.size()
+        H, m = self.num_heads, self.num_landmarks
+
+        # 1. 投影与维度转换 [B, H, L, head_D]
+        q = self.q_proj(query).view(B, L, H, self.head_dim).transpose(1, 2)
+        k = self.k_proj(key).view(B, L, H, self.head_dim).transpose(1, 2)
+        v = self.v_proj(value).view(B, L, H, self.head_dim).transpose(1, 2)
+
+        # 2. 选取地标点 (Landmarks)
+        seg_len = max(1, L // m)
+        q_landmarks = F.avg_pool2d(q, kernel_size=(seg_len, 1), stride=(seg_len, 1))
+        k_landmarks = F.avg_pool2d(k, kernel_size=(seg_len, 1), stride=(seg_len, 1))
+
+        # 3. 计算 Nystrom 近似
+        # 计算核心组件：A(L, m), B(m, m), C(m, L)
+        scale = 1.0 / math.sqrt(self.head_dim)
+        A = torch.softmax(torch.matmul(q, k_landmarks.transpose(-2, -1)) * scale, dim=-1)
+        B_mat = torch.softmax(torch.matmul(q_landmarks, k_landmarks.transpose(-2, -1)) * scale, dim=-1)
+        C = torch.softmax(torch.matmul(q_landmarks, k.transpose(-2, -1)) * scale, dim=-1)
+
+        # 4. 矩阵求逆与合并
+        B_inv = self.iterative_inv(B_mat)
+        # 计算 (A * B_inv * C) * V
+        context = A @ B_inv @ (C @ v)
+
+        # 5. 还原形状并投影输出
+        context = context.transpose(1, 2).contiguous().view(B, L, D)
+        return self.out_proj(context), None
+
+
+# ==========================================
+# 3. 组合层：MR-Nystrom Transformer Layer
+# ==========================================
+class MR_NystromTransformerLayer(nn.Module):
+    """
+    完整的 Transformer 编码层，包含 Nystrom 注意力和 MR 化的 FFN。
+    修复了参数兼容性问题。
+    """
+    def __init__(self, d_model=512, nhead=4, dim_feedforward=1024, dropout=0.15, r=64, num_landmarks=64):
+        super().__init__()
+        self.self_attn = MR_NystromAttention(d_model, nhead, dropout, r, num_landmarks)
+        
+        self.linear1 = MRBlock(d_model, dim_feedforward, r=r)
+        self.linear2 = MRBlock(dim_feedforward, d_model, r=r)
+        
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout_attn = nn.Dropout(dropout)
+        self.dropout_ffn = nn.Dropout(dropout)
+        self.act = nn.GELU()
+
+    # 关键点：必须包含 src_mask 和 src_key_padding_mask 参数
+    def forward(self, x, src_mask=None, src_key_padding_mask=None):
+        """
+        参数:
+            x: 输入序列 [Batch, Seq, Dim]
+            src_mask: 序列掩码 (PyTorch Encoder 会传入)
+            src_key_padding_mask: Padding 掩码 (PyTorch Encoder 会传入)
+        """
+        # 1. 注意力支路 (Pre-Norm)
+        residual = x
+        x = self.norm1(x)
+        
+        # 注意：目前的 Nystrom 实现未显式处理 mask，先透传输入
+        # 如果需要处理长短不一的 Bag，后续需在 MR_NystromAttention 中实现 mask 逻辑
+        x, _ = self.self_attn(x, x, x) 
+        
+        x = residual + self.dropout_attn(x)
+        
+        # 2. FFN 支路
+        residual = x
+        x = self.norm2(x)
+        x = self.linear2(self.act(self.linear1(x)))
+        x = residual + self.dropout_ffn(x)
+        
+        return x
 class MR_MultiheadAttention(nn.Module):
     def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64):
         super().__init__()
@@ -91,7 +170,7 @@ class MR_MultiheadAttention(nn.Module):
         self.head_dim = embed_dim // num_heads
         assert self.head_dim * num_heads == self.embed_dim, "embed_dim 必须能被 num_heads 整除"
 
-        # 使用 MRBlock 替代原生的 nn.Linear
+        # 核心：使用 MRBlock 替代线性投影，保护流形
         self.q_proj = MRBlock(embed_dim, embed_dim, r=r)
         self.k_proj = MRBlock(embed_dim, embed_dim, r=r)
         self.v_proj = MRBlock(embed_dim, embed_dim, r=r)
@@ -100,60 +179,34 @@ class MR_MultiheadAttention(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, query, key, value):
-        # 默认 batch_first=True, shape: [B, L, D]
+        # query shape: [B, L_q, D] -> 比如原型 [1, 4, 512]
+        # key shape:   [B, L_k, D] -> 比如 Bag [1, 138, 512]
         B, L_q, _ = query.size()
         _, L_k, _ = key.size()
+        H = self.num_heads
 
-        # 1. 线性映射并分头
-        q = self.q_proj(query).view(B, L_q, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(key).view(B, L_k, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(value).view(B, L_k, self.num_heads, self.head_dim).transpose(1, 2)
+        # 1. 线性映射并分头 (修复的关键：使用各自的长度 L_q 和 L_k，或者直接用 -1)
+        # 投影后形状: [B, H, L, head_dim]
+        q = self.q_proj(query).view(B, L_q, H, self.head_dim).transpose(1, 2)
+        k = self.k_proj(key).view(B, L_k, H, self.head_dim).transpose(1, 2)
+        v = self.v_proj(value).view(B, L_k, H, self.head_dim).transpose(1, 2)
 
-        # 2. 计算注意力分数
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        # 2. 计算注意力分数 [B, H, L_q, L_k]
+        scale = 1.0 / math.sqrt(self.head_dim)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+        
         attn_weights = torch.softmax(scores, dim=-1)
         attn_weights = self.dropout(attn_weights)
 
-        # 3. 聚合 Value
+        # 3. 聚合 Value [B, H, L_q, head_dim]
         attn_output = torch.matmul(attn_weights, v)
         
-        # 4. 拼接多头并经过最终的 MRBlock 输出映射
+        # 4. 拼接多头并经过最终的 MRBlock
+        # 形状还原回 [B, L_q, D]
         attn_output = attn_output.transpose(1, 2).contiguous().view(B, L_q, self.embed_dim)
         out = self.out_proj(attn_output)
 
-        # 返回输出和平均注意力权重（保持与 PyTorch 原生 API 一致）
         return out, attn_weights.mean(dim=1)
-class MR_TransformerEncoderLayer(nn.Module):
-    def __init__(self, d_model=512, nhead=4, dim_feedforward=512, dropout=0.15, r=64):
-        super().__init__()
-        # 使用基于 MR 的 Attention
-        self.self_attn = MR_MultiheadAttention(embed_dim=d_model, num_heads=nhead, dropout=dropout, r=r)
-
-        # 替换 FFN 中的两个线性层
-        self.linear1 = MRBlock(d_model, dim_feedforward, r=r)
-        self.linear2 = MRBlock(dim_feedforward, d_model, r=r)
-
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.dropout1 = nn.Dropout(dropout)
-        self.dropout2 = nn.Dropout(dropout)
-        self.dropout3 = nn.Dropout(dropout)
-        self.activation = nn.GELU()
-
-    # 👉 修复点：添加了 src_mask, src_key_padding_mask 和 **kwargs 兼容 PyTorch 底层调用
-    def forward(self, src, src_mask=None, src_key_padding_mask=None, **kwargs):
-        # 1. Self-Attention 模块
-        # 因为在你的 MIL 场景下（对聚类后的特征做 Attention）没有 padding，所以直接传入 src 即可
-        src2, _ = self.self_attn(src, src, src)
-        src = src + self.dropout1(src2)
-        src = self.norm1(src)
-
-        # 2. FFN 模块
-        src2 = self.linear2(self.dropout2(self.activation(self.linear1(src))))
-        src = src + self.dropout3(src2)
-        src = self.norm2(src)
-        
-        return src
 class Manager(object):
     def __init__(self, cfg):
         self.cfg = cfg
@@ -195,14 +248,18 @@ class Manager(object):
         r_val = 64 
         
         # 1. 替换 Context Encoder (仅包装一层我们手写的 Layer)
+        encoder_layer = MR_NystromTransformerLayer(
+    d_model=512, 
+    nhead=4, 
+    dim_feedforward=512, 
+    dropout=0.15, 
+    r=r_val, 
+    num_landmarks=64
+)
+
+        # 构建多层 Encoder
         self.context_encoder = nn.TransformerEncoder(
-            MR_TransformerEncoderLayer(
-                d_model=512, 
-                nhead=4, 
-                dim_feedforward=512, 
-                dropout=0.15,
-                r=r_val
-            ),
+            encoder_layer, 
             num_layers=1
         ).to(self.device)
         # 1. 定义标准的 Multihead Cross-Attention 模块
@@ -214,7 +271,7 @@ class Manager(object):
         ).to(self.device)
         self.momentum = 0.9
         # 加载特征 (建议加上 .to(self.dtype) 保持数据精度一致)
-        loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_2.pt').to(self.device).to(self.dtype)
+        # loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_2.pt').to(self.device).to(self.dtype)
         
        
        
@@ -232,7 +289,7 @@ class Manager(object):
             self.key = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, self.feature_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
             self.prompt = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, cfg['prompt_length'], self.embedding_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
             self.learnable_prototypes = nn.Parameter(
-    0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
+    0.02 * torch.randn(8, 512, dtype=self.dtype, device=self.device)
 )
             # 初始化 Tunable Vector (保持你原有的代码)
             self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
@@ -305,7 +362,10 @@ class Manager(object):
 
             # model
             set_tunable_v(self.tunable_v, self.cfg['task_num']) # Only the tunable vectors of the current dataset classes are trained.
-            self.model = QPMIL_VL(self.cfg, self.base_model, self.device, self.key,self.prompt, self.tunable_v,self.learnable_prototypes,self.current_ensemble_classes, self.train_key_frequency,self.context_encoder,self.cross_attention)
+            self.model = QPMIL_VL(self.cfg, self.base_model,
+                                  self.device, self.key,self.prompt, 
+                                  self.tunable_v,self.learnable_prototypes,self.current_ensemble_classes, 
+                                  self.train_key_frequency,self.context_encoder,self.cross_attention)
             print('[setup] Model construction completed')
 
             # optimizer

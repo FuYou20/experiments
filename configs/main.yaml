@@ -1,10 +1,10 @@
 # training setting
-cuda_id: 3 # which gpu to use
+cuda_id: 0 # which gpu to use
 loss_function: cross_entropy # the loss function
 result_dir: results # directory to save results when train
 task_num: 0 # task num
 epochs: [12] # the number of train epoch for each dataset
-bp_every_batch: 16 # mini-batch when train
+bp_every_batch: 8 # mini-batch when train
 eval_every_batch: 1 # mini-batch when evaluate
 pooling: max # What pooling is used to get query vector [mean, max]
 only_val_loss: False # Whether to use only the loss metric on the validation set to monitor the learning process, otherwise, use both loss and acc metrics.
@@ -15,17 +15,16 @@ check_key_matching: False # if check key matching frequency
 print_mb_key_matching: False # if print mini-batch key matching frequency
 check_feature: False # if check the feature distribution of image and text
 
-
 # dataset
-dataset_names: [tcga_lung] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
+dataset_names: [tcga_rcc] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
 dataset_label_shift: [0] # The initial labels of the two subtypes of each dataset are 0 and 1.
-dataset_subtype_num: [2] # Number of subtypes in each dataset
+dataset_subtype_num: [3] # Number of subtypes in each dataset
 dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset # the root directory of dataset
 path_split: /{}/datasplit/fold_{}.npz # the path of data split
 
-path_feat: /{}/feats-l1-s256_{}/pt_files # the dir path of feat
+path_feat: /{}/tiles-10x-s256_{}/feats-CONCH/pt_files # the dir path of feat
 path_table: /{}/table/{}_path_subtype_x10_processed.csv # the path of table
-path_coords: /data1/chengyinguo/experiments/handle_wsi/CLAM-master/RESULTS_DIRECTORY/lung/patches
+path_coords: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-10x-s256_CONCH/patches
 class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
 feat_format: pt # instance features format
 batch_size: 1 # Can only be 1.
