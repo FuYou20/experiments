@@ -1,5 +1,5 @@
 # training setting
-cuda_id: 0 # which gpu to use
+cuda_id: 4 # which gpu to use
 loss_function: cross_entropy # the loss function
 result_dir: results # directory to save results when train
 task_num: 0 # task num

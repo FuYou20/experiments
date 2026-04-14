@@ -91,12 +91,45 @@ def print_config(config):
 def get_device(gpu_id):
     return torch.device('cuda:' + str(gpu_id) if torch.cuda.is_available() else 'cpu')
 
-
+def focal_loss(logits, targets, alpha=None, gamma=2.0, reduction='mean'):
+    """
+    Focal Loss 的函数式实现。
+    
+    参数:
+    - logits: 模型的原始输出 (未经过 Softmax)，形状为 [Batch_size, Num_classes]
+    - targets: 真实的标签索引，形状为 [Batch_size]
+    - alpha: 类别权重，用于处理类别不平衡 (List 或 Tensor)。默认为 None。
+    - gamma: 聚焦参数，控制对简单样本的打压力度。通常设为 2.0。
+    - reduction: 'mean', 'sum', 或 'none'。
+    """
+    # 1. 计算标准的交叉熵损失 (此时不进行 reduction，保留每个样本的独立 loss)
+    # ce_loss = -log(p_t)
+    ce_loss = F.cross_entropy(logits, targets, weight=alpha, reduction='none')
+    
+    # 2. 获取目标类别的预测概率 p_t
+    # 这是一个非常高效且数值稳定的推导：因为 ce_loss = -log(p_t)，所以 p_t = exp(-ce_loss)
+    pt = torch.exp(-ce_loss)
+    
+    # 3. 计算 Focal Loss 的调制系数 (1 - p_t)^gamma
+    focal_term = (1 - pt) ** gamma
+    
+    # 4. 应用调制系数
+    loss = focal_term * ce_loss
+    
+    # 5. 按照要求进行归约
+    if reduction == 'mean':
+        return loss.mean()
+    elif reduction == 'sum':
+        return loss.sum()
+    else:
+        return loss
 def get_loss_function(loss_function_name):
     if loss_function_name == 'cross_entropy':
-        return F.cross_entropy
+            return F.cross_entropy
+    elif loss_function_name == 'focal_loss':
+            return focal_loss
     else:
-        raise NotImplementedError("Please specify a valid loss function.")
+        raise NotImplementedError(f"未实现该损失函数: {loss_function_name}")
 
 
 def get_init_key_frequency(config):

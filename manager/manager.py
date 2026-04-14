@@ -260,7 +260,7 @@ class Manager(object):
         # 构建多层 Encoder
         self.context_encoder = nn.TransformerEncoder(
             encoder_layer, 
-            num_layers=1
+            num_layers=3
         ).to(self.device)
         # 1. 定义标准的 Multihead Cross-Attention 模块
         self.cross_attention = MR_MultiheadAttention(
@@ -288,8 +288,9 @@ class Manager(object):
             # 初始化 key 和 prompt (保持你原有的代码)
             self.key = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, self.feature_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
             self.prompt = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, cfg['prompt_length'], self.embedding_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
+            
             self.learnable_prototypes = nn.Parameter(
-    0.02 * torch.randn(8, 512, dtype=self.dtype, device=self.device)
+    0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
 )
             # 初始化 Tunable Vector (保持你原有的代码)
             self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
@@ -857,12 +858,7 @@ class Manager(object):
         clf_loss = self.loss_function(bag_preds, bag_label)
         # total loss
         total_loss = clf_loss + self.cfg['lambda'] * loss_dict['orthogonal_loss'] + self.cfg['beta'] * loss_dict['class_sim_loss'] + self.cfg['gamma'] * loss_dict['prototype_separation_loss']
-        if clf_loss>0.5: #损失过大学的不好，扩展
-            self.momentum = 0.9
-        else:
-            self.momentum = 0.999 #损失还可以学的不好，保持
-        if clf_loss < 0.1:
-            self.momentum = 0.999999999999
+        
         print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, orthogonal_loss = {:.6f}, class similarity loss = {:.6f}, prototype_separation_loss = {:.6f}".format(
                 i_batch, total_loss.item(), clf_loss.item(), loss_dict['orthogonal_loss'].item()
                 ,loss_dict['class_sim_loss'].item(),loss_dict['prototype_separation_loss'].item()))

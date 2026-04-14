@@ -12,9 +12,14 @@ from fast_pytorch_kmeans import KMeans as PyTorchKMeans
 from sklearn.metrics import silhouette_score
 
 
+import math
+import torch
+
 def build_2d_sincos_position_embedding(coords, embed_dim=512, temperature=10000.):
     """
     根据输入的 2D 坐标生成绝对的正余弦位置编码。
+    【修复 2.1】：引入全局最大跨度等比例缩放，严格保持病理切片物理微环境的各向同性。
+    
     参数:
     - coords: [N, 2] 形状的物理坐标
     - embed_dim: 特征维度 (必须能被 4 整除，比如 512)
@@ -23,27 +28,31 @@ def build_2d_sincos_position_embedding(coords, embed_dim=512, temperature=10000.
     """
     assert embed_dim % 4 == 0, "特征维度必须能被 4 整除"
     
-    # 1. 坐标归一化 (极度重要)：将巨大的物理坐标缩放到 [0, 2π] 范围内
-    # 这样能保证不同尺寸切片上的结构相对比例一致
+    # 1. 计算当前切片物理坐标的边界
     coords_min = coords.min(dim=0, keepdim=True)[0]
     coords_max = coords.max(dim=0, keepdim=True)[0]
-    coords_norm = (coords - coords_min) / (coords_max - coords_min + 1e-5) # 映射到 [0, 1]
+    
+    # 🟢 核心修复：计算 X 和 Y 方向上的最大物理跨度，作为全局统一的缩放尺
+    max_range = (coords_max - coords_min).max() 
+    
+    # 2. 等比例归一化
+    coords_norm = (coords - coords_min) / (max_range + 1e-5) 
     coords_norm = coords_norm * 2 * math.pi # 映射到 [0, 2π]
     
     x, y = coords_norm[:, 0], coords_norm[:, 1]
     
-    # 2. 生成频率项
+    # 3. 生成频率项
     dim_t = torch.arange(embed_dim // 4, dtype=torch.float32, device=coords.device)
     dim_t = temperature ** (2 * dim_t / (embed_dim // 2))
     
-    # 3. 计算正余弦
+    # 4. 计算正余弦
     pos_x = x.unsqueeze(1) / dim_t
     pos_y = y.unsqueeze(1) / dim_t
     
     pos_x = torch.stack((pos_x.sin(), pos_x.cos()), dim=2).flatten(1) # [N, embed_dim // 2]
     pos_y = torch.stack((pos_y.sin(), pos_y.cos()), dim=2).flatten(1) # [N, embed_dim // 2]
     
-    # 4. 拼接 x 和 y 的编码
+    # 5. 拼接 x 和 y 的编码
     pe = torch.cat((pos_x, pos_y), dim=1) # [N, embed_dim]
     return pe
 
@@ -1309,7 +1318,11 @@ class QPMIL_VL(nn.Module):
         self.logit_scale = base_model.logit_scale
         self.device = device
         self.learnable_prototypes = learnable_prototypes
-        
+        K_num = 4 # 假设你的原型数量是 8
+        # 🟢 注册全局信用分（Buffer不会被优化器更新，但会保存在模型权重中）
+        # 初始大家都为 1.0 (满分)
+        self.register_buffer('prototype_credit', torch.ones(K_num))
+        self.credit_momentum = 0.95 # 信用分的平滑更新动量
         
         self.context_encoder = context_encoder
         self.cross_attention = cross_attention
@@ -1830,106 +1843,146 @@ class QPMIL_VL(nn.Module):
 
     #     return bag_feature
     
-        
-    
-    def _get_bag_feature(self, x_list, indices, mini_batch, momentum=0.9, coords=None):
+    def _get_bag_feature(self, x_list, indices, mini_batch, eval=False, coords=None):
         """
-        Prototype-guided Aggregation
-        Adapted from TOP: https://github.com/miccaiif/TOP
-
-        :param x_list: [Tensor(B=1, N, C), ], list of multiple WSI samples.
-        :param indices: Tensor(MB, match_size), the matching indices.
-        :param mini_batch: the mini-batch size.
-        :return: bag-level feature: Tensor(MB, 1, C).
+        Prototype-guided Aggregation 
+        (防塌陷终极版：信用守门 + 严格的 3 扩 4 动态机制)
         """
         embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
         prototype_features = self.text_encoder(embedding, tokenized_prompts)
         prototype_features = prototype_features / prototype_features.norm(dim=-1, keepdim=True)
-        prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
+        prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) 
         
+        batch_attention_distribution = []
         bag_feature_list = []
         
-        # ========================================================
-        # [新增]：初始化动态采样比例数组 (如果尚未初始化)
-        # ========================================================
-        if not hasattr(self, 'cluster_c_array'):
-            self.cluster_c_array = [0.1, 0.1,0.1,0.1,0.1,0.1,0.1,0.1] # 初始均分
-            
-        # 动态更新超参数设定
-        total_budget = 0.90    # 4个簇总共提取 60% 的 WSI
-        min_c = 0.03           # 保底机制：绝对不能少于 5%
-        dynamic_budget = total_budget - (8 * min_c) # 剩下 40% 预算按贡献瓜分
-        ema_momentum = 0.9     # 平滑更新动量
+        K_num = self.learnable_prototypes.shape[0] 
+        assert K_num >= 4, "当前 3扩4 策略要求初始原型数量至少为 4 个！"
         
-        for i, x in enumerate(x_list):
-           
-            # 只需要高判别区域内的特征
-            x = x.squeeze()
-            x_norm = x / x.norm(dim=-1, keepdim=True)
-            c = coords[i].squeeze().to(x.device) # [修改点] 强制将坐标移动到与特征 x 相同的 GPU 上
-             
+        total_budget = 0.90            
+        min_c = 0.03                   
+        
+        if not hasattr(self, 'prototype_credit'):
+            self.register_buffer('prototype_credit', torch.ones(K_num, device=x_list[0].device))
+            self.credit_momentum = 0.95
 
+        for i, x in enumerate(x_list):
             
-            # 传入动态更新的 top_percent_array
+            if x.dim() == 3 and x.shape[0] == 1:
+                x = x.squeeze(0) 
+            elif x.dim() == 1:
+                x = x.unsqueeze(0)
+                
+            x_norm = x / x.norm(dim=-1, keepdim=True)
+            c = coords[i].squeeze(0).to(x.device) if coords is not None else None
+            
+            # ========================================================
+            # 🚀 [阶段 1]：信用守门 + 3 扩 4 逻辑
+            # ========================================================
+            with torch.no_grad(): 
+                p_norm = F.normalize(self.learnable_prototypes, p=2, dim=-1)
+                sim_matrix = torch.mm(x_norm, p_norm.t()) 
+                
+                tau = 0.1 
+                soft_assign = torch.softmax(sim_matrix / tau, dim=1) 
+                wsi_natural_pref = soft_assign.mean(dim=0) # [4]
+                
+                # 获取底线保护的信用分
+                min_credit_floor = 0.05 
+                credit_on_device = torch.clamp(self.prototype_credit.to(x.device), min=min_credit_floor)
+                
+                # ----------------------------------------------------
+                # 🌟 [核心改变] 计算“有效价值” (面积 x 语言模型信用)
+                # ----------------------------------------------------
+                adjusted_pref = wsi_natural_pref * credit_on_device
+                
+                # 对有效价值进行排序
+                sorted_adj, sorted_indices = torch.sort(adjusted_pref, descending=True)
+                
+                # 获取第3名和第4名的“有效价值”
+                p_3rd_adj = sorted_adj[2]
+                p_4th_adj = sorted_adj[3]
+                
+                # ----------------------------------------------------
+                # 🌟 [核心改变] 扩张评估：基础是 3 个。
+                # 只有第 4 名的有效价值超过第 3 名的 50% (可调)，才允许扩展到 4 个
+                # ----------------------------------------------------
+                expansion_threshold = 0.50 
+                
+                # 防除零保护
+                if p_3rd_adj > 1e-6 and p_4th_adj > (p_3rd_adj * expansion_threshold):
+                    dynamic_K = 4
+                    mode_str = "高价值特征溢出，从 3 扩展至 4"
+                else:
+                    dynamic_K = 3
+                    mode_str = "第4名有效价值不足，保持为 3"
+                
+                active_indices = sorted_indices[:dynamic_K]
+                
+                # 重新进行预算分配 (只分配给激活的原型)
+                current_cluster_c_array = torch.zeros(K_num, device=x.device)
+                active_pref = adjusted_pref[active_indices]
+                active_pref_normalized = active_pref / (active_pref.sum() + 1e-8)
+                
+                current_dynamic_budget = total_budget - (dynamic_K * min_c)
+                current_cluster_c_array[active_indices] = min_c + current_dynamic_budget * active_pref_normalized
+                
+                target_clusters = active_indices.tolist() 
+
+                if i == 0 and not eval:
+                    pref_log = [f"{v.item()*100:>5.1f}%" for v in wsi_natural_pref]
+                    credit_log = [f"{v.item():>6.3f}" for v in credit_on_device]
+                    adj_log = [f"{v.item()*100:>5.2f}%" for v in adjusted_pref] # 打印有效价值
+                    budget_log = [f"{v.item()*100:>5.1f}%" for v in current_cluster_c_array]
+                    
+                    ratio_val = (p_4th_adj / (p_3rd_adj + 1e-8)).item() * 100
+                    print(f"🔥 [信用守门 3扩4] 第4/第3名有效价值比: {ratio_val:.1f}% -> {mode_str}个原型")
+            # ========================================================
+            
             all_top_indices = get_top_indices_around_prototypes_plan_b(
-                X_tensor=x_norm, prototypes=self.learnable_prototypes, top_percent_array=self.cluster_c_array
+                X_tensor=x_norm, 
+                prototypes=self.learnable_prototypes, 
+                top_percent_array=current_cluster_c_array
             )
 
             result_dict = {}
             for cluster_id, val in all_top_indices.items():
                 result_dict[cluster_id] = torch.as_tensor(val, device=x.device)
             
-            target_clusters = [0,1,2,3,4,5,6,7]
-            transformed_features_list = [] # 用于存放各个簇经过 Transformer 后的特征
+            transformed_features_list = [] 
             cluster_lengths = {} 
             cluster_order = []
 
             for cid in target_clusters:
                 if cid in result_dict and result_dict[cid].numel() > 0:
-                    # 1. 提取当前簇的特征
                     cluster_indices = result_dict[cid].long()
-                    cluster_features = x[cluster_indices]  # [N_cid, 512]
-                    # 3. 提取当前簇对应的真实物理坐标
-                    cluster_coords = c[cluster_indices]    # [N_cid, 2]
-                            
-                            # 4. 生成 2D 位置编码
-                    pe = build_2d_sincos_position_embedding(
-                                cluster_coords, 
-                                embed_dim=x.shape[-1] # 512
-                            ).to(x.device)
-                            
-                            # 5. 将位置信息注入特征 (直接相加)
-                    cluster_features_with_pe = cluster_features + pe 
+                    cluster_features = x[cluster_indices]  
                     
-                   
+                    if c is not None:
+                        cluster_coords = c[cluster_indices]    
+                        pe = build_2d_sincos_position_embedding(
+                            cluster_coords, embed_dim=x.shape[-1]
+                        ).to(x.device)
+                        cluster_features_with_pe = cluster_features + pe 
+                    else:
+                        cluster_features_with_pe = cluster_features
                     
-                    # 6. 扩充 Batch 维度送入 Transformer
-                    transformer_input = cluster_features_with_pe.unsqueeze(0) # [1, N_cid, 512]
-                    
-                    # 7. 独立送入 Transformer
-                    cluster_output = self.context_encoder(transformer_input) # [1, N_cid, 512]
+                    transformer_input = cluster_features_with_pe.unsqueeze(0) 
+                    cluster_output = self.context_encoder(transformer_input)  
                     out_feat = cluster_output.squeeze(0)
                     
-                    # 8. 剥离 Batch 维度并收集
-                    transformed_features_list.append(out_feat) # [N_cid, 512]
-                    
-                    # 记录当前簇的 ID 和它的 Patch 数量
+                    transformed_features_list.append(out_feat)
                     cluster_lengths[cid] = out_feat.size(0)
                     cluster_order.append(cid)
-                else:
-                    print(f"⚠️ Warning: Cluster {cid} is empty in this WSI. Skipping...")
 
-            # 5. 将处理好的各簇特征拼接成一个大的 Tensor
             if len(transformed_features_list) > 0:
                 output_features = torch.cat(transformed_features_list, dim=0) 
             else:
                 output_features = self.context_encoder(x.unsqueeze(0)).squeeze(0)
 
-            # 1. 扩充 Batch 维度以适应 batch_first=True 的输入要求
             Q = prototype_features[i].unsqueeze(0) 
             K_V = output_features.unsqueeze(0)
             
-            # 2. 执行 Cross-Attention
             attn_output, attn_weights = self.cross_attention(
                 query=Q,
                 key=K_V,
@@ -1937,78 +1990,76 @@ class QPMIL_VL(nn.Module):
             )
 
             out_features = attn_output.squeeze(0) 
-            weights = attn_weights.squeeze(0)
+            weights = attn_weights.squeeze(0) 
             
+            # ========================================================
+            # 🚀 [阶段 2]：收集真实反馈与更新信用
+            # ========================================================
             prototype_cluster_preference = {} 
             start_idx = 0
             
             for cid in cluster_order:
                 length = cluster_lengths[cid]
                 end_idx = start_idx + length
-                
-                # 截取属于当前簇的注意力权重
                 cluster_attn = weights[:, start_idx:end_idx]
-                
-                # 计算得分
-                cluster_score = cluster_attn.sum(dim=-1) # [match_size]
-                
-                prototype_cluster_preference[cid] = cluster_score
+                prototype_cluster_preference[cid] = cluster_attn.sum().item() 
                 start_idx = end_idx
                 
-            # ========================================================
-            # [新增]：动态比例更新与打印
-            # ========================================================
-            if i == 0:
-                print("\n" + "="*50)
-                print("🔄 [动态分配] 更新后的各簇提取比例 (top_percent):")
+            if not eval:
+                max_score = max(prototype_cluster_preference.values()) if prototype_cluster_preference else 1.0
+                max_score = max(max_score, 1e-5) 
                 
-            for cid in target_clusters:
-                # 获取当前图对这个簇的注意力占比
-                if cid in prototype_cluster_preference:
-                    obs_ratio = prototype_cluster_preference[cid].mean().item()
-                else:
-                    obs_ratio = 0.0
+                activation_log = [] 
+                pref_tensor = torch.zeros(K_num, device=x.device)
+                
+                for cid in range(K_num):
+                    if cid in prototype_cluster_preference:
+                        current_activation = prototype_cluster_preference[cid] / max_score
+                        pref_tensor[cid] = prototype_cluster_preference[cid]
+                    else:
+                        current_activation = 0.0
+                        
+                    activation_log.append(f"{current_activation:>6.3f}")
+                        
+                    old_credit = self.prototype_credit[cid]
+                    new_credit = (self.credit_momentum * old_credit) + ((1.0 - self.credit_momentum) * current_activation)
+                    self.prototype_credit[cid] = max(new_credit, min_credit_floor)
                     
-                # 目标比例 = 保底值 + (动态预算 * 注意力反馈占比)
-                target_c = min_c + (dynamic_budget * obs_ratio)
-                
-                # EMA 平滑更新
-                old_c = self.cluster_c_array[cid]
-                new_c = (ema_momentum * old_c) + ((1.0 - ema_momentum) * target_c)
-                self.cluster_c_array[cid] = new_c
-                
-                # 仅打印 i=0 时的最新比例
+                pref_prob = pref_tensor / (pref_tensor.sum() + 1e-8)
+                batch_attention_distribution.append(pref_prob)
+                    
                 if i == 0:
-                    print(f" -> 簇 {cid} : {new_c * 100:>5.2f}%")
-                    print(new_c * len(x))
-            if i == 0:
-                print("="*50 + "\n")
+                    print("-" * 70)
+                    print(f"👁️  1. 视觉天然偏好 (看面积): [{', '.join(pref_log)}]")
+                    print(f"🏦  2. 全局信用评分 (看质量): [{', '.join(credit_log)}]")
+                    print(f"⚖️  *. 最终有效价值 (1 x 2): [{', '.join(adj_log)}]")
+                    print(f"🎯  3. 最终分配预算 (带保底): [{', '.join(budget_log)}]")
+                    print("-" * 70)
+                    print(f"🧠  4. 语言层真实反馈(唤醒度): [{', '.join(activation_log)}]")
+                    print("="*70 + "\n")
             # ========================================================
 
-            # 2. 计算每个 Patch 的重要性得分
-            patch_scores = torch.mean(weights, dim=-1) # 形状: [match_size]
+            patch_scores = torch.mean(weights, dim=-1) 
+            N_final = out_features.size(0)
+            
+            topk_values, topk_indices = torch.topk(patch_scores, k=N_final, dim=0)
+            topk_features = out_features[topk_indices] 
 
-            # 3. 动态确定 K 值
-            N = out_features.size(0)
-            K = N
-
-            # 4. 获取 Top-K 的索引
-            topk_values, topk_indices = torch.topk(patch_scores, k=K, dim=0)
-
-            # 5. 利用索引提取对应的特征
-            topk_features = out_features[topk_indices] # 形状: [K, C]
-
-            # 6. 聚合为 WSI 级别的 Bag Feature
-            bag_feature = torch.mean(topk_features, dim=0, keepdim=True) # 形状: [1, C]
+            bag_feature = torch.mean(topk_features, dim=0, keepdim=True) 
             bag_feature_list.append(bag_feature)
             
-        # 整合 Batch 特征
-        bag_feature = torch.cat(bag_feature_list, dim=0) # [MB, C]
+        if not eval and len(batch_attention_distribution) > 0:
+            batch_pref_probs = torch.stack(batch_attention_distribution, dim=0)
+        else:
+            batch_pref_probs = None
+            
+        bag_feature = torch.cat(bag_feature_list, dim=0) 
         bag_feature = bag_feature / bag_feature.norm(dim=-1, keepdim=True)
-        bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+        bag_feature = bag_feature.unsqueeze(1) 
 
-        return bag_feature, prototype_features
+        return bag_feature, prototype_features, batch_pref_probs
 
+        
     def _compute_class_sim_loss(self, enhanced_class_feature): # class similarity loss
         features = enhanced_class_feature[0]
         n_cls = features.shape[0]
@@ -2157,7 +2208,7 @@ class QPMIL_VL(nn.Module):
 
         # Vision Branch (QPMIL)
         indices, matching_loss = self._query_prototype_pool(x_list, mini_batch,eval) # Prototype Pool [MB, match_size]
-        bag_feature,prototype_features = self._get_bag_feature(x_list, indices, mini_batch,momentum,coords=coords) # Prototype-guided Aggregation  [MB, 1, C]
+        bag_feature,prototype_features,batch_pref_probs = self._get_bag_feature(x_list, indices, mini_batch,coords=coords,eval=eval) # Prototype-guided Aggregation  [MB, 1, C]
 
         # Language Branch (CFE)
         enhanced_class_feature = self.tunable_v_learner(self.prompt_learner.class_ensemble_feature) # Tunable Vector [num_cls, C]
@@ -2175,11 +2226,23 @@ class QPMIL_VL(nn.Module):
             class_sim_loss = self._compute_class_sim_loss(enhanced_class_feature)
             orthogonal_loss = self.get_orthogonal_loss(prototype_features,eval)
             prototype_separation_loss = self.compute_prototype_separation_loss(self.learnable_prototypes,eval=eval)
-            
+            load_balance_loss = torch.tensor(0.0, device=self.device)
+            if batch_pref_probs is not None:
+                # 1. 计算整个 Batch 对各个原型的平均唤醒率 [K_num]
+                mean_routing_prob = batch_pref_probs.mean(dim=0)
+                
+                # 2. MoE 标准均衡公式： K * sum(P_i^2)
+                # 这个值域在 [1.0, K] 之间。如果完全均匀，值为 1.0；如果完全坍缩到一个簇，值为 K。
+                K_num = self.learnable_prototypes.shape[0]
+                load_balance_loss = K_num * torch.sum(mean_routing_prob ** 2)
+                
+                # 因为最小值是 1.0，我们减去 1.0 使得最理想情况的 Loss 为 0
+                load_balance_loss = load_balance_loss - 1.0
             loss_dict = {
                 'orthogonal_loss': orthogonal_loss.float(),
                 'class_sim_loss': class_sim_loss.float(),
                 'prototype_separation_loss': prototype_separation_loss.float(),
+                'load_balance_loss': load_balance_loss.float() * 0.1
             }
 
             feature_dict = {
