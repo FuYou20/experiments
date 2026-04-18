@@ -260,7 +260,7 @@ class Manager(object):
         # 构建多层 Encoder
         self.context_encoder = nn.TransformerEncoder(
             encoder_layer, 
-            num_layers=3
+            num_layers=1
         ).to(self.device)
         # 1. 定义标准的 Multihead Cross-Attention 模块
         self.cross_attention = MR_MultiheadAttention(
@@ -269,7 +269,7 @@ class Manager(object):
             dropout=0.15, 
             r=r_val
         ).to(self.device)
-        self.momentum = 0.9
+        
         # 加载特征 (建议加上 .to(self.dtype) 保持数据精度一致)
         # loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_2.pt').to(self.device).to(self.dtype)
         
@@ -408,15 +408,20 @@ class Manager(object):
             self._run_training()
 
             # load best checkpoint
+            # load best checkpoint
             if self.cfg['load_best_ckpt']:
                 print('[infor] loading best checkpoint...')
                 best_ckpt_path = osp.join(self.current_save_result_dir, 'model_ckpts', 'best.pth')
                 checkpoint = torch.load(best_ckpt_path, map_location=self.device)
 
                 if self.cfg['opt_name'] == 'adam':
-                    for key, value in checkpoint.items():
-                        if 'key' in key or 'prompt' in key or 'tunable_v' in key:
-                            self.model.state_dict()[key].copy_(value)
+                    # 定义所有需要被恢复的可训练组件名字
+                    target_keys = ['key', 'prompt', 'tunable_v', 'learnable_prototypes', 'context_encoder', 'cross_attention']
+                    
+                    for k, value in checkpoint.items():
+                        if any(target in k for target in target_keys):
+                            if k in self.model.state_dict():
+                                self.model.state_dict()[k].copy_(value)
                 else:
                     raise NotImplementedError('Invalid optimizer')
 
@@ -619,7 +624,7 @@ class Manager(object):
             print('[train] fold: {}, task: {}, epoch: {}'.format(self.cfg['data_split_seed'], self.cfg['task_num'], last_epoch))
             print('[train] lr={:.8f}'.format(self.optimizer.param_groups[0]['lr']))
             wandb.log({'train/lr/val': self.optimizer.param_groups[0]['lr']})
-
+            self.cfg['current_epoch'] = epoch
             # val datasets of previous tasks are also evaluated during training
             # supervise the catastrophic forgetting process
             if self.cfg['check_forgetting_process']:
@@ -697,7 +702,16 @@ class Manager(object):
     def _get_state_dict(self, epoch=None):
         if self.cfg['opt_name'] == 'adam':
             return_dict = {'epoch': epoch}
-            return_dict.update({key: val for key, val in self.model.state_dict().items() if 'key' in key or 'prompt' in key or 'tunable_v' in key})
+            
+            # 定义所有需要被保存的可训练组件名字
+            target_keys = ['key', 'prompt', 'tunable_v', 'learnable_prototypes', 'context_encoder', 'cross_attention']
+            
+            saved_params = {}
+            for k, v in self.model.state_dict().items():
+                if any(target in k for target in target_keys):
+                    saved_params[k] = v
+                    
+            return_dict.update(saved_params)
         else:
             raise NotImplementedError('Invalid optimizer')
 
@@ -709,12 +723,12 @@ class Manager(object):
             pass
         model.eval()
 
-        idx_collector, x_collector, y_collector,coords_collector= [], [], [], []
+        idx_collector, x_collector, y_collector,coords_collector,cluster_collector= [], [], [], [],[]
         all_idx, all_pred, all_gt, all_key_frequencies = [], [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int)
         i_batch = 0
         eval_every_batch = self.cfg['eval_every_batch']
 
-        for data_idx, data_x, data_y,coords in loader: # [B, 1], [B, N, C], [B, 1]: B = 1
+        for data_idx, data_x, data_y,coords,cluster in loader: # [B, 1], [B, N, C], [B, 1]: B = 1
             i_batch += 1
 
             data_x = data_x.to(self.device)
@@ -723,11 +737,12 @@ class Manager(object):
             y_collector.append(data_y)
             idx_collector.append(data_idx)
             coords_collector.append(coords)
+            cluster_collector.append(cluster)
 
             # in a mini_batch
             if i_batch % eval_every_batch == 0:
                 # evaluate network
-                cur_pred, key_indices = model(x_collector, eval=True,coords=coords_collector) # [MB, num_cls]
+                cur_pred, key_indices = model(x_collector, is_eval=True,coords=coords_collector,custer=cluster_collector) # [MB, num_cls]
                 all_pred.append(cur_pred.detach().cpu())
                 all_gt.append(torch.cat(y_collector, dim=0))
                 all_idx.append(torch.cat(idx_collector, dim=0))
@@ -739,7 +754,7 @@ class Manager(object):
                 all_key_frequencies += key_frequencies
 
                 # reset mini-batch
-                idx_collector, x_collector, y_collector,coords_collector = [], [], [], []
+                idx_collector, x_collector, y_collector,coords_collector,cluster_collector = [], [], [], [],[]
                 torch.cuda.set_device(self.cfg['cuda_id'])
                 torch.cuda.empty_cache()
 
@@ -768,13 +783,13 @@ class Manager(object):
     def _train_each_epoch(self):
         self.model.eval()
 
-        idx_collector, x_collector, y_collector,coords_collector = [], [], [], []
+        idx_collector, x_collector, y_collector,coords_collector,culster_collector = [], [], [], [],[]
         all_pred, all_gt, all_key_frequencies, all_feature_dict = [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int), {'image': [], 'text': []}
         i_batch = 0
         train_loader = self.data_loader[self.current_dataset]['train']
         bp_every_batch = self.cfg['bp_every_batch']
 
-        for data_idx, data_x, data_y,coords in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
+        for data_idx, data_x, data_y,coords,cluster in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
             i_batch += 1
 
             data_y += self.cfg['dataset_label_shift'][self.cfg['task_num'] - 1] # label shift
@@ -785,11 +800,12 @@ class Manager(object):
             y_collector.append(data_y)
             idx_collector.append(data_idx)
             coords_collector.append(coords)
+            culster_collector.append(cluster)
 
             # in a mini-batch
             if i_batch % bp_every_batch == 0:
                 # update network
-                cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector,coords_collector) # [MB, num_cls]
+                cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector,coords_collector,culster_collector) # [MB, num_cls]
                 all_pred.append(cur_pred.detach().cpu())
                 all_gt.append(torch.cat(y_collector, dim=0).detach().cpu())
 
@@ -805,7 +821,7 @@ class Manager(object):
                 all_feature_dict['text'].append(feature_dict['text'].detach().cpu())
 
                 # reset mini-batch
-                idx_collector, x_collector, y_collector,coords_collector = [], [], [], []
+                idx_collector, x_collector, y_collector,coords_collector,culster_collector = [], [], [], [],[]
                 torch.cuda.set_device(self.cfg['cuda_id'])
                 torch.cuda.empty_cache()
 
@@ -843,12 +859,12 @@ class Manager(object):
         ortho_loss = torch.norm(sim_matrix - identity, p='fro')
         
         return ortho_loss
-    def _update_network(self, i_batch, xs, ys, idx_num,coords):
+    def _update_network(self, i_batch, xs, ys, idx_num,coords,custer):
         """
         Update network using one mini-batch data
         """
         
-        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,momentum=self.momentum,coords=coords) # [MB, num_cls]
+        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,coords=coords,custer=custer) # [MB, num_cls]
   
         # zero gradients buffer
         self.optimizer.zero_grad()
@@ -857,13 +873,12 @@ class Manager(object):
         bag_label = torch.cat(ys, dim=0).squeeze(-1)  # [MB, ]
         clf_loss = self.loss_function(bag_preds, bag_label)
         # total loss
-        total_loss = clf_loss + self.cfg['lambda'] * loss_dict['orthogonal_loss'] + self.cfg['beta'] * loss_dict['class_sim_loss'] + self.cfg['gamma'] * loss_dict['prototype_separation_loss']
+        total_loss = clf_loss  + self.cfg['beta'] * loss_dict['class_sim_loss'] + self.cfg['gamma'] * loss_dict['prototype_separation_loss'] 
         
-        print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, orthogonal_loss = {:.6f}, class similarity loss = {:.6f}, prototype_separation_loss = {:.6f}".format(
-                i_batch, total_loss.item(), clf_loss.item(), loss_dict['orthogonal_loss'].item()
+        print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, class similarity loss = {:.6f}, prototype_separation_loss = {:.6f}".format(
+                i_batch, total_loss.item(), clf_loss.item()
                 ,loss_dict['class_sim_loss'].item(),loss_dict['prototype_separation_loss'].item()))
         wandb_dict = {'train/total loss': total_loss.item(), 'train/classification loss': clf_loss.item(),
-                      'train/loss_ortho':loss_dict['orthogonal_loss'].item(),
                       'train/class similarity loss': loss_dict['class_sim_loss'].item()}
         wandb.log(wandb_dict)
 

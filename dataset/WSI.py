@@ -66,12 +66,13 @@ def spatial_neighbor_aggregation(features, coords, k=8, method='mean'):
 
 class WSIClf(Dataset):
     # 1. 修改：增加 coord_path 参数
-    def __init__(self, patient_ids: list, feat_path: str, table_path: str, feat_format: str, coord_path: str):
+    def __init__(self, patient_ids: list, feat_path: str, table_path: str, feat_format: str, coord_path: str,path_culster:str):
         super(WSIClf, self).__init__()
 
         self.read_path = feat_path
         self.read_format = feat_format
         self.coord_path = coord_path  # 2. 保存坐标文件夹路径
+        self.path_cluster = path_culster
 
         info = ['sid', 'sid2pid', 'sid2label', 'pid2label']
         from .data_utils import retrieve_from_table_clf
@@ -99,12 +100,13 @@ class WSIClf(Dataset):
        
         # 拼接路径：coord_path/slide_id.h5
         # 如果你的文件名是 slide_id.svs.h5，请改为: sid + '.svs.h5'
-        h5_path = osp.join(self.coord_path, sid + '.h5') 
+        h5_path = osp.join(self.coord_path, sid + '.h5')
+        cluster_path = osp.join(self.path_cluster, sid + '_cluster.pt')
         with h5py.File(h5_path, 'r') as f:
             # CLAM 生成的 key 固定为 'coords'
             coords = torch.from_numpy(f['coords'][:]).float()
         # feats = spatial_neighbor_aggregation(feats,coords=coords)
-        
+        cluster = read_patch_data(cluster_path, dtype='torch')
 
         # 4. 修改：返回 4 个值
-        return index, feats, label, coords
+        return index, feats, label, coords,cluster

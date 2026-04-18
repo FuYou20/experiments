@@ -4,7 +4,7 @@
         "classnames": {
             "tcga_rcc": {
                 
-    "CCRCC": [
+                "CCRCC": [
         "clear cell renal cell carcinoma",
         "tumor cells with abundant clear cytoplasm and sharply defined cell membranes",
         "tumor cells arranged in nests or acini separated by a delicate, branching chicken-wire vascular network",
@@ -22,6 +22,7 @@
         "tumor cells showing wrinkled, raisinoid nuclei with distinct perinuclear halos",
         "solid sheets of large cells with prominent cell membranes, perinuclear clearing, and occasional binucleation"
     ]
+
 
             },
             "tcga_lung": {

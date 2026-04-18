@@ -123,11 +123,30 @@ def focal_loss(logits, targets, alpha=None, gamma=2.0, reduction='mean'):
         return loss.sum()
     else:
         return loss
-def get_loss_function(loss_function_name):
+from functools import partial
+
+# (确保你之前写的 focal_loss 纯函数在同一个文件或已被导入)
+# def focal_loss(logits, targets, alpha=None, gamma=2.0, reduction='mean'): ...
+
+def get_loss_function(loss_function_name, class_weights=None, gamma=2.0):
+    """
+    损失函数工厂方法 (进阶版：支持类别不平衡与难样本聚焦)
+    
+    参数:
+    - loss_function_name: 'cross_entropy' 或 'focal_loss'
+    - class_weights: 针对不平衡分布计算出的类别权重 (Tensor)
+    - gamma: Focal Loss 的聚焦参数 (默认 2.0)
+    """
     if loss_function_name == 'cross_entropy':
-            return F.cross_entropy
+        # 标准交叉熵同样支持传入 weight 来缓解不平衡
+        if class_weights is not None:
+            return partial(F.cross_entropy, weight=class_weights)
+        return F.cross_entropy
+        
     elif loss_function_name == 'focal_loss':
-            return focal_loss
+        # 利用 partial 将 alpha 和 gamma 提前绑定，返回一个只需要 (logits, targets) 的新函数
+        return partial(focal_loss, alpha=class_weights, gamma=gamma)
+        
     else:
         raise NotImplementedError(f"未实现该损失函数: {loss_function_name}")
 

@@ -1,5 +1,6 @@
 import sys
 import os
+os.environ["WANDB_MODE"] = "offline"
 
 base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(base_dir)
@@ -11,7 +12,9 @@ import wandb
 def main(config):
     print_config(config)
     manager = Manager(config) # Operation Class
-    wandb.login(key="e5c5c0fe9b86b5328189ccb248991c153178b184")
+
+
+    # wandb.login(key="e5c5c0fe9b86b5328189ccb248991c153178b184")
 
     manager.incre_train() # incremental training
     print('[infor] end of program execution')

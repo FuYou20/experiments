@@ -1,5 +1,5 @@
 # training setting
-cuda_id: 4 # which gpu to use
+cuda_id: 7 # which gpu to use
 loss_function: cross_entropy # the loss function
 result_dir: results # directory to save results when train
 task_num: 0 # task num
@@ -14,7 +14,7 @@ check_forgetting_process: False # if check forgetting process
 check_key_matching: False # if check key matching frequency
 print_mb_key_matching: False # if print mini-batch key matching frequency
 check_feature: False # if check the feature distribution of image and text
-
+current_epoch: 0 # if check the performance of each epoch during training (note: set eval_every_batch to 1 when current_epoch_check is True)
 # dataset
 dataset_names: [tcga_rcc] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
 dataset_label_shift: [0] # The initial labels of the two subtypes of each dataset are 0 and 1.
@@ -25,6 +25,7 @@ path_split: /{}/datasplit/fold_{}.npz # the path of data split
 path_feat: /{}/tiles-10x-s256_{}/feats-CONCH/pt_files # the dir path of feat
 path_table: /{}/table/{}_path_subtype_x10_processed.csv # the path of table
 path_coords: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-10x-s256_CONCH/patches
+path_culster: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-10x-s256_CONCH/cluster_results/spatialeiden
 class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
 feat_format: pt # instance features format
 batch_size: 1 # Can only be 1.
@@ -38,7 +39,7 @@ csm_logit_scale: 100 # Cosine similarity matrix logit scale (set default in TOP:
 alpha: 0.5 # the amplitude factor of tunable vector (set default in TaskRes: https://github.com/geekyutao/TaskRes)
 lambda: 0.1 # the weight of matching loss (set default value)
 beta: 0.1 # the weight of class similarity loss (set default value)
-gamma: 0.1 # the weight of distillation loss (set default value)
+gamma: 0.5 # the weight of distillation loss (set default value)
 max_norm: 1 # gradient norm (if None, no clipping)
 
 # CONCH
@@ -46,9 +47,9 @@ conch_ckpt_path: /data1/chengyinguo/pre_models/CONCH/pytorch_model.bin  # path o
 conch_path_feat: CONCH # to fill the path of feat
 
 # prototype pool (key, prompt) (***Validation set hyperparameter tuning***)
-pool_size: 5 # M: size of prototype pool
+pool_size: 8 # M: size of prototype pool
 prompt_length: 18 # L_P: length of each prompt
-match_size: 4 # N: size of matching keys
+match_size: 8 # N: size of matching keys
 
 # optimizer
 opt_name: adam # use which optimizer to train the network

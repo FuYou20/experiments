@@ -65,7 +65,7 @@ def get_data_loaders(cfg):
             raise NotImplementedError("Please specify a valid architecture.")
         path_table = cfg['path_table'].format(dataset_name, dataset_name.upper())
 
-        train_set = WSIClf(pids_train, path_feat, path_table, cfg['feat_format'],cfg['path_coords'])
+        train_set = WSIClf(pids_train, path_feat, path_table, cfg['feat_format'],cfg['path_coords'],cfg['path_culster'])
         print('sids_train: count:', len(train_set), 'value:', train_set.sids)
         train_loader = DataLoader(train_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
@@ -73,7 +73,7 @@ def get_data_loaders(cfg):
                                   )
         data_loader['train'] = train_loader
 
-        val_set = WSIClf(pids_val, path_feat, path_table, cfg['feat_format'],cfg['path_coords'])
+        val_set = WSIClf(pids_val, path_feat, path_table, cfg['feat_format'],cfg['path_coords'],cfg['path_culster'])
         print('sids_val: count:', len(val_set), 'value:', val_set.sids)
         val_loader = DataLoader(val_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
@@ -81,7 +81,7 @@ def get_data_loaders(cfg):
                                   )
         data_loader['val'] = val_loader
 
-        test_set = WSIClf(pids_test, path_feat, path_table, cfg['feat_format'],cfg['path_coords'])
+        test_set = WSIClf(pids_test, path_feat, path_table, cfg['feat_format'],cfg['path_coords'],cfg['path_culster'])
         print('sids_test: count:', len(test_set), 'value:', test_set.sids)
         test_loader = DataLoader(test_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
