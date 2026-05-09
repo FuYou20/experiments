@@ -10,7 +10,7 @@ import pandas as pd
 import re
 import ast
 import openpyxl
-
+import time
 from utils import get_device, BinClf_Evaluator, MultiClf_Evaluator, get_loss_function, get_init_key_frequency, mkdir_if_missing, get_current_ensemble_classes, rename_keys, check_feature_distribution, plot_key_matching_heatmap, get_current_eval_dataloader
 from models.conch import create_model_from_pretrained
 from models import freeze_weight, set_tunable_v, QPMIL_VL, EarlyStopping
@@ -163,12 +163,15 @@ class MR_NystromTransformerLayer(nn.Module):
         
         return x
 class MR_MultiheadAttention(nn.Module):
-    def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64):
+    # 🌟 [修改] __init__ 增加 temperature 参数，默认设为 0.05
+    def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64, temperature=0.05):
         super().__init__()
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.head_dim = embed_dim // num_heads
         assert self.head_dim * num_heads == self.embed_dim, "embed_dim 必须能被 num_heads 整除"
+
+        self.temperature = temperature # 🌟 [新增] 保存温度值
 
         # 核心：使用 MRBlock 替代线性投影，保护流形
         self.q_proj = MRBlock(embed_dim, embed_dim, r=r)
@@ -185,8 +188,7 @@ class MR_MultiheadAttention(nn.Module):
         _, L_k, _ = key.size()
         H = self.num_heads
 
-        # 1. 线性映射并分头 (修复的关键：使用各自的长度 L_q 和 L_k，或者直接用 -1)
-        # 投影后形状: [B, H, L, head_dim]
+        # 1. 线性映射并分头
         q = self.q_proj(query).view(B, L_q, H, self.head_dim).transpose(1, 2)
         k = self.k_proj(key).view(B, L_k, H, self.head_dim).transpose(1, 2)
         v = self.v_proj(value).view(B, L_k, H, self.head_dim).transpose(1, 2)
@@ -195,6 +197,13 @@ class MR_MultiheadAttention(nn.Module):
         scale = 1.0 / math.sqrt(self.head_dim)
         scores = torch.matmul(q, k.transpose(-2, -1)) * scale
         
+        # ==========================================
+        # 🌟 [核心修复]：施加额外的温度缩放 (Temperature Scaling)
+        # ==========================================
+        # 原本 scores 之间的差异极小，除以一个很小的值（如 0.05），
+        # 相当于把差异放大了 20 倍！再经过 Softmax 的指数放大，就能形成明显的波峰。
+        scores = scores / self.temperature
+        
         attn_weights = torch.softmax(scores, dim=-1)
         attn_weights = self.dropout(attn_weights)
 
@@ -202,7 +211,6 @@ class MR_MultiheadAttention(nn.Module):
         attn_output = torch.matmul(attn_weights, v)
         
         # 4. 拼接多头并经过最终的 MRBlock
-        # 形状还原回 [B, L_q, D]
         attn_output = attn_output.transpose(1, 2).contiguous().view(B, L_q, self.embed_dim)
         out = self.out_proj(attn_output)
 
@@ -252,7 +260,7 @@ class Manager(object):
     d_model=512, 
     nhead=4, 
     dim_feedforward=512, 
-    dropout=0.15, 
+    dropout=0.4, 
     r=r_val, 
     num_landmarks=64
 )
@@ -263,11 +271,13 @@ class Manager(object):
             num_layers=1
         ).to(self.device)
         # 1. 定义标准的 Multihead Cross-Attention 模块
+        # 在定义 cross_attention 的地方加上 temperature 参数
         self.cross_attention = MR_MultiheadAttention(
             embed_dim=512, 
             num_heads=4, 
             dropout=0.15, 
-            r=r_val
+            r=r_val,
+            temperature=0.2  # 🌟 [新增] 控制注意力尖锐程度的核心枢纽
         ).to(self.device)
         
         # 加载特征 (建议加上 .to(self.dtype) 保持数据精度一致)
@@ -292,6 +302,9 @@ class Manager(object):
             self.learnable_prototypes = nn.Parameter(
     0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
 )
+            self.base_learnable_prototypes = nn.Parameter(
+    0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
+)
             # 初始化 Tunable Vector (保持你原有的代码)
             self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
             prototype_lr = cfg['adam_lr'] * 0.1
@@ -303,8 +316,9 @@ class Manager(object):
                 {'params': self.prompt},
                 {'params': self.tunable_v,'lr':cfg['adam_lr'] },
                 
-                # [新增] 将你的原型特征加入优化器，使其可以在训练中微调！
-                {'params':self.learnable_prototypes},
+                # # [新增] 将你的原型特征加入优化器，使其可以在训练中微调！
+                # {'params':self.learnable_prototypes},
+                # {'params':self.base_learnable_prototypes},
                 
                 # [修改点]：只将 requires_grad 为 True 的参数传给优化器
                 # 这样就能完美避开 MRBlock 里面被冻结的 Geometric Anchor 权重
@@ -365,7 +379,7 @@ class Manager(object):
             set_tunable_v(self.tunable_v, self.cfg['task_num']) # Only the tunable vectors of the current dataset classes are trained.
             self.model = QPMIL_VL(self.cfg, self.base_model,
                                   self.device, self.key,self.prompt, 
-                                  self.tunable_v,self.learnable_prototypes,self.current_ensemble_classes, 
+                                  self.tunable_v,self.learnable_prototypes,self.base_learnable_prototypes,self.current_ensemble_classes, 
                                   self.train_key_frequency,self.context_encoder,self.cross_attention)
             print('[setup] Model construction completed')
 
@@ -663,7 +677,7 @@ class Manager(object):
                 if self.cfg['only_val_loss']:
                     monitor_metric = val_loss
                 else:
-                    monitor_metric = (val_loss + (1 - val_acc)) / 2
+                    monitor_metric =  0.7 * (1 - val_acc) + 0.3 * val_loss
 
             if last_epoch > self.cfg['lrs_warmup']:
                 self.lr_scheduler.step(monitor_metric)
@@ -780,60 +794,131 @@ class Manager(object):
 
         return eval_results
 
+    
+  
+
     def _train_each_epoch(self):
-        self.model.eval()
+            self.model.eval() # 注意：这里是 train 阶段，但用了 eval()，这通常用于提特征或只训练特定层
 
-        idx_collector, x_collector, y_collector,coords_collector,culster_collector = [], [], [], [],[]
-        all_pred, all_gt, all_key_frequencies, all_feature_dict = [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int), {'image': [], 'text': []}
-        i_batch = 0
-        train_loader = self.data_loader[self.current_dataset]['train']
-        bp_every_batch = self.cfg['bp_every_batch']
+            idx_collector, x_collector, y_collector, coords_collector, culster_collector = [], [], [], [], []
+            all_pred, all_gt, all_key_frequencies, all_feature_dict = [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int), {'image': [], 'text': []}
+            i_batch = 0
+            train_loader = self.data_loader[self.current_dataset]['train']
+            bp_every_batch = self.cfg['bp_every_batch']
 
-        for data_idx, data_x, data_y,coords,cluster in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
-            i_batch += 1
+            # === Epoch 总耗时统计累加器 ===
+            time_data_load_total = 0.0
+            time_to_gpu_total = 0.0
+            time_update_net_total = 0.0
+            time_metrics_cpu_total = 0.0
+            time_empty_cache_total = 0.0
+            
+            # === 当前 Mini-Batch 耗时统计累加器 ===
+            mb_time_data_load = 0.0
+            mb_time_to_gpu = 0.0
 
-            data_y += self.cfg['dataset_label_shift'][self.cfg['task_num'] - 1] # label shift
-            data_x = data_x.to(self.device)
-            data_y = data_y.to(self.device)
+            torch.cuda.synchronize()
+            epoch_start_time = time.perf_counter()
+            data_load_start = time.perf_counter()
 
-            x_collector.append(data_x)
-            y_collector.append(data_y)
-            idx_collector.append(data_idx)
-            coords_collector.append(coords)
-            culster_collector.append(cluster)
+            for data_idx, data_x, data_y, coords, cluster in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
+                data_load_end = time.perf_counter()
+                curr_load_time = data_load_end - data_load_start
+                mb_time_data_load += curr_load_time
+                time_data_load_total += curr_load_time
+                
+                i_batch += 1
 
-            # in a mini-batch
-            if i_batch % bp_every_batch == 0:
-                # update network
-                cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector,coords_collector,culster_collector) # [MB, num_cls]
-                all_pred.append(cur_pred.detach().cpu())
-                all_gt.append(torch.cat(y_collector, dim=0).detach().cpu())
+                data_y += self.cfg['dataset_label_shift'][self.cfg['task_num'] - 1] # label shift
+                
+                # --- 1. 记录数据搬运至 GPU 的耗时 ---
+                to_gpu_start = time.perf_counter()
+                data_x = data_x.to(self.device, non_blocking=True) # 建议加上 non_blocking=True 加速
+                data_y = data_y.to(self.device, non_blocking=True)
+                torch.cuda.synchronize()
+                curr_to_gpu_time = time.perf_counter() - to_gpu_start
+                mb_time_to_gpu += curr_to_gpu_time
+                time_to_gpu_total += curr_to_gpu_time
 
-                key_indices = key_indices.detach().cpu()
-                key_frequencies = torch.zeros(self.cfg['pool_size'], dtype=torch.int)
-                for index in key_indices.flatten():
-                    key_frequencies[index] += 1
-                all_key_frequencies += key_frequencies
-                if self.cfg['print_mb_key_matching']:
-                    print('[key matching frequencies]', key_frequencies.tolist())
+                x_collector.append(data_x)
+                y_collector.append(data_y)
+                idx_collector.append(data_idx)
+                coords_collector.append(coords)
+                culster_collector.append(cluster)
 
-                all_feature_dict['image'].append(feature_dict['image'].detach().cpu())
-                all_feature_dict['text'].append(feature_dict['text'].detach().cpu())
+                # in a mini-batch
+                if i_batch % bp_every_batch == 0:
+                    # --- 2. 记录网络更新耗时 (Forward + Backward) ---
+                    torch.cuda.synchronize()
+                    update_start = time.perf_counter()
+                    cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector, coords_collector, culster_collector) # [MB, num_cls]
+                    torch.cuda.synchronize()
+                    mb_time_update = time.perf_counter() - update_start
+                    time_update_net_total += mb_time_update
 
-                # reset mini-batch
-                idx_collector, x_collector, y_collector,coords_collector,culster_collector = [], [], [], [],[]
-                torch.cuda.set_device(self.cfg['cuda_id'])
-                torch.cuda.empty_cache()
+                    # --- 3. 记录数据移回 CPU 和指标计算的耗时 ---
+                    metrics_start = time.perf_counter()
+                    all_pred.append(cur_pred.detach().cpu())
+                    all_gt.append(torch.cat(y_collector, dim=0).detach().cpu())
 
-        all_pred = torch.cat(all_pred, dim=0)  # [num_slide, num_cls]
-        all_gt = torch.cat(all_gt, dim=0).squeeze(1)  # [num_slide, ]
-        all_feature_dict['image'] = torch.cat(all_feature_dict['image'], dim=0) # [num_slide, C]
-        all_feature_dict['text'] = torch.cat(all_feature_dict['text'], dim=0) # [num_slide, num_cls, C]
+                    key_indices = key_indices.detach().cpu()
+                    key_frequencies = torch.zeros(self.cfg['pool_size'], dtype=torch.int)
+                    for index in key_indices.flatten():
+                        key_frequencies[index] += 1
+                    all_key_frequencies += key_frequencies
+                    if self.cfg['print_mb_key_matching']:
+                        print('[key matching frequencies]', key_frequencies.tolist())
 
-        train_cltor = dict()
-        train_cltor['pred'] = {'y': all_gt, 'y_hat': all_pred, 'all_key_frequencies': all_key_frequencies, 'all_feature_dict': all_feature_dict}
+                    all_feature_dict['image'].append(feature_dict['image'].detach().cpu())
+                    all_feature_dict['text'].append(feature_dict['text'].detach().cpu())
+                    mb_time_metrics = time.perf_counter() - metrics_start
+                    time_metrics_cpu_total += mb_time_metrics
 
-        return train_cltor
+                    # reset mini-batch
+                    idx_collector, x_collector, y_collector, coords_collector, culster_collector = [], [], [], [], []
+                    torch.cuda.set_device(self.cfg['cuda_id'])
+                    
+                    # --- 4. 记录清空 CUDA 缓存的耗时 ---
+                    torch.cuda.synchronize()
+                    empty_cache_start = time.perf_counter()
+                    torch.cuda.empty_cache()
+                    torch.cuda.synchronize()
+                    mb_time_empty = time.perf_counter() - empty_cache_start
+                    time_empty_cache_total += mb_time_empty
+
+                    # === 打印当前 Mini-Batch 的诊断日志 ===
+                    mb_total_time = mb_time_data_load + mb_time_to_gpu + mb_time_update + mb_time_metrics + mb_time_empty
+                    
+
+                    # 清零当前 Mini-Batch 的累加器
+                    mb_time_data_load = 0.0
+                    mb_time_to_gpu = 0.0
+
+                # 重置 DataLoader 开始计时器 (必须放在 for 循环最后，这样才能准确测出下一次读取数据的耗时)
+                data_load_start = time.perf_counter()
+
+            # [Epoch 结束，整合张量]
+            all_pred = torch.cat(all_pred, dim=0)  # [num_slide, num_cls]
+            all_gt = torch.cat(all_gt, dim=0).squeeze(1)  # [num_slide, ]
+            all_feature_dict['image'] = torch.cat(all_feature_dict['image'], dim=0) # [num_slide, C]
+            all_feature_dict['text'] = torch.cat(all_feature_dict['text'], dim=0) # [num_slide, num_cls, C]
+
+            train_cltor = dict()
+            train_cltor['pred'] = {'y': all_gt, 'y_hat': all_pred, 'all_key_frequencies': all_key_frequencies, 'all_feature_dict': all_feature_dict}
+
+            # === 打印 Epoch 级总诊断日志 ===
+            torch.cuda.synchronize()
+            total_time = time.perf_counter() - epoch_start_time
+            print(f"\n[{'Epoch Time Diagnostics (TOTAL)':^36}]")
+            print(f"Total Epoch Time:      {total_time:.4f} s")
+            print(f"1. DataLoader Wait:    {time_data_load_total:.4f} s ({time_data_load_total/total_time*100:.1f}%)")
+            print(f"2. Data to GPU:        {time_to_gpu_total:.4f} s ({time_to_gpu_total/total_time*100:.1f}%)")
+            print(f"3. Network Update:     {time_update_net_total:.4f} s ({time_update_net_total/total_time*100:.1f}%)")
+            print(f"4. CPU Metrics & Copy: {time_metrics_cpu_total:.4f} s ({time_metrics_cpu_total/total_time*100:.1f}%)")
+            print(f"5. CUDA Empty Cache:   {time_empty_cache_total:.4f} s ({time_empty_cache_total/total_time*100:.1f}%)")
+            print("=" * 38)
+
+            return train_cltor
    
     def get_orthogonal_loss(self,):
         # 1. 收集并拼接所有的 prompt
@@ -859,33 +944,57 @@ class Manager(object):
         ortho_loss = torch.norm(sim_matrix - identity, p='fro')
         
         return ortho_loss
-    def _update_network(self, i_batch, xs, ys, idx_num,coords,custer):
+    def _update_network(self, i_batch, xs, ys, idx_num, coords, custer):
         """
         Update network using one mini-batch data
         """
         
-        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs,coords=coords,custer=custer) # [MB, num_cls]
+        # 1. Forward pass
+        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs, coords=coords, custer=custer) # [MB, num_cls]
   
+        # 2. Get true labels
+        bag_label = torch.cat(ys, dim=0).squeeze(-1)  # [MB, ]
+
+        # ==========================================
+        # 🟢 [新增] 结算记忆库：比对预测结果，决定哪些特征可以入库
+        # ==========================================
+        # 获取模型的预测类别 (假设是分类任务，取概率最大的索引)
+        pred_labels = torch.argmax(bag_preds, dim=1)
+        
+        # 生成一个布尔掩码，指示哪些样本预测正确了 [True, False, True...]
+        is_correct_mask = (pred_labels == bag_label).cpu().tolist()
+        print(f"\n[DEBUG Manager] 准备结算 Batch {i_batch}:")
+        print(f"  -> 真实标签 (True): {bag_label.cpu().tolist()}")
+        print(f"  -> 预测标签 (Pred): {pred_labels.cpu().tolist()}")
+        print(f"  -> 入库通行证 (Mask): {is_correct_mask}")
+        
+        # 通知模型执行结算逻辑 (将暂存区中，对应 is_correct 为 True 的特征正式写入记忆库)
+        if hasattr(self.model, 'commit_to_memory_bank'):
+            self.model.commit_to_memory_bank(is_correct_mask)
+        # ==========================================
+
         # zero gradients buffer
         self.optimizer.zero_grad()
 
         # classification loss
-        bag_label = torch.cat(ys, dim=0).squeeze(-1)  # [MB, ]
         clf_loss = self.loss_function(bag_preds, bag_label)
-        # total loss
-        total_loss = clf_loss  + self.cfg['beta'] * loss_dict['class_sim_loss'] + self.cfg['gamma'] * loss_dict['prototype_separation_loss'] 
         
-        print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, class similarity loss = {:.6f}, prototype_separation_loss = {:.6f}".format(
+        # total loss
+        total_loss = clf_loss  + self.cfg['beta'] * loss_dict['class_sim_loss'] 
+        
+        print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, class similarity loss = {:.6f}".format(
                 i_batch, total_loss.item(), clf_loss.item()
-                ,loss_dict['class_sim_loss'].item(),loss_dict['prototype_separation_loss'].item()))
+                ,loss_dict['class_sim_loss'].item()))
+        
         wandb_dict = {'train/total loss': total_loss.item(), 'train/classification loss': clf_loss.item(),
-                      'train/class similarity loss': loss_dict['class_sim_loss'].item()}
+                      'train/class similarity loss': loss_dict['class_sim_loss'].item()} # Added missing metric to wandb
         wandb.log(wandb_dict)
 
         # backward gradients and update networks
         total_loss.backward()
         if self.cfg['max_norm'] != 'None':
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg['max_norm'])
+            
         if self.cfg['opt_name'] == 'adam':
             for param in self.model.parameters():
                 if param.grad is not None:
@@ -893,6 +1002,7 @@ class Manager(object):
                         param.grad = None # Only the matched key and prompt are updated.
         else:
             raise NotImplementedError('Invalid optimizer')
+            
         self.optimizer.step()
 
         return bag_preds, key_indices, feature_dict

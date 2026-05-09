@@ -31,6 +31,7 @@ def read_datasplit_npz(path: str):
 
 
 def seed_worker(worker_id):
+   
     worker_seed = torch.initial_seed() % 2**32
     np.random.seed(worker_seed)
     random.seed(worker_seed)
@@ -64,12 +65,17 @@ def get_data_loaders(cfg):
         else:
             raise NotImplementedError("Please specify a valid architecture.")
         path_table = cfg['path_table'].format(dataset_name, dataset_name.upper())
+        import time
+        t_start = time.perf_counter()
 
         train_set = WSIClf(pids_train, path_feat, path_table, cfg['feat_format'],cfg['path_coords'],cfg['path_culster'])
+        t_end = time.perf_counter()
+        print(f'[infor] Finished loading dataset. Time taken: {t_end - t_start:.2f} seconds')
+        print(f'[infor] Time to load dataset: {t_end - t_start:.2f} seconds')
         print('sids_train: count:', len(train_set), 'value:', train_set.sids)
         train_loader = DataLoader(train_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],
-                                  shuffle=True, worker_init_fn=seed_worker, collate_fn=default_collate
+                                  shuffle=True, worker_init_fn=seed_worker, collate_fn=default_collate,pin_memory=True
                                   )
         data_loader['train'] = train_loader
 
@@ -81,7 +87,7 @@ def get_data_loaders(cfg):
                                   )
         data_loader['val'] = val_loader
 
-        test_set = WSIClf(pids_test, path_feat, path_table, cfg['feat_format'],cfg['path_coords'],cfg['path_culster'])
+        test_set = WSIClf(pids_test, path_feat, path_table, cfg['feat_format'],cfg['path_coords'],cfg['path_culster']) 
         print('sids_test: count:', len(test_set), 'value:', test_set.sids)
         test_loader = DataLoader(test_set, batch_size=cfg['batch_size'],
                                   generator=seed_generator(cfg['data_split_seed']), num_workers=cfg['num_workers'],

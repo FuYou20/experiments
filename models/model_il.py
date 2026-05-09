@@ -4,6 +4,9 @@ import torch.nn.functional as F
 import math
 from .conch import tokenize, get_tokenizer
 import numpy as np
+import time
+import os
+import matplotlib.pyplot as plt
 from utils import  get_loss_function
 def build_2d_sincos_position_embedding(coords, embed_dim=512, temperature=10000.):
     """
@@ -354,7 +357,9 @@ class QPMIL_VL(nn.Module):
     The first VL-based framework with Queryable Prototype MIL, QPMIL-VL, specially for incremental WSI classification.
     Paper: https://arxiv.org/abs/2410.10573
     """
-    def __init__(self, cfg, base_model, device, key, prompt, tunable_v,learnable_prototypes, current_ensemble_classes, train_key_frequency,context_encoder,cross_attention):
+    def __init__(self, cfg, base_model, device, key, prompt, tunable_v, 
+             learnable_prototypes, base_learnable_prototypes, # <--- 补上这里
+             current_ensemble_classes, train_key_frequency, context_encoder, cross_attention):
         """
         :param cfg: the dict of configuration parameters.
         :param base_model: the basic pre-trained VL model, e.g., CONCH.
@@ -370,12 +375,17 @@ class QPMIL_VL(nn.Module):
         self.logit_scale = base_model.logit_scale
         self.device = device
         self.learnable_prototypes = learnable_prototypes
-        K_num = learnable_prototypes.shape[0]
-        # 🟢 注册全局信用分（Buffer不会被优化器更新，但会保存在模型权重中）
-        # 初始大家都为 1.0 (满分)
-        self.register_buffer('prototype_credit', torch.ones(K_num))
-        self.credit_momentum = 0.95 # 信用分的平滑更新动量
-        self.loss_function = get_loss_function(cfg['loss_function'])
+        feature_dim = 512 # 你的真实特征维度
+        bank_size = self.cfg.get('bank_size', 1024) 
+        
+        # 1. 原有的：存储簇平均特征 (Cluster Mean)
+        self.register_buffer('memory_bank', torch.zeros(bank_size, feature_dim))
+        
+        # 2. 🟢 [新增] 同步队列：存储真实最高分样本 (Real Prototype Patch)
+        self.register_buffer('patch_memory_bank', torch.zeros(bank_size, feature_dim))
+        
+        self.register_buffer('bank_ptr', torch.zeros(1, dtype=torch.long))
+        self.register_buffer('bank_is_full', torch.zeros(1, dtype=torch.bool))
         self.context_encoder = context_encoder
         self.cross_attention = cross_attention
         """
@@ -395,7 +405,14 @@ class QPMIL_VL(nn.Module):
             self.penalty_table = self._get_penalty_table(train_key_frequency)
         else:
             self.penalty_table = None
+        # 🟢 [新增] 特征记忆库初始化
+        bank_size = self.cfg.get('bank_size', 1024) # 设置记忆库最大容量
+        embed_dim = 512
         
+        # register_buffer 保证这些变量会被存入 state_dict 且随模型移动到 GPU，但不参与梯度计算
+        self.register_buffer('memory_bank', torch.zeros(bank_size, embed_dim))
+        self.register_buffer('bank_ptr', torch.zeros(1, dtype=torch.long))
+        self.register_buffer('bank_is_full', torch.zeros(1, dtype=torch.bool))
     
 
     def _get_penalty_table(self, train_key_frequency):
@@ -480,20 +497,26 @@ class QPMIL_VL(nn.Module):
 
 
 
-    def _get_bag_feature(self, x_list, indices, mini_batch, coords, custer, is_eval):
-        # 获取当前 Epoch，默认 0
-        current_epoh = self.cfg.get('current_epoch', 0)
+    
+
+
+    def _get_bag_feature(self, x_list, indices, mini_batch, coords, cluster, is_eval):
+        # 🌟 阶段划分阈值 (可以写进 self.cfg 中动态配置)
+        current_epoch = self.cfg.get('current_epoch', 0)
+        warmup_epochs = self.cfg.get('warmup_epochs', 2) # 前期纯训练阶段的结束 epoch
+        build_epochs = self.cfg.get('build_epochs', 4)   # 建库阶段的结束 epoch
         
         """
-        Prototype-guided Aggregation with Momentum Update & Attention Modulation
+        Ultimate Memory-Bank Aggregation
+        (Raw Features + Dual Memory Bank + Early Pruning + Curriculum Learning)
         """
         # ==========================================
-        # 0. 提取文本原型特征 (主干网络用)
+        # 0. 提取文本原型特征
         # ==========================================
         embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
         prototype_features = self.text_encoder(embedding, tokenized_prompts)
         prototype_features = F.normalize(prototype_features, dim=-1)
-        prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
+        prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1)
 
         bag_feature_list = []
         
@@ -501,18 +524,41 @@ class QPMIL_VL(nn.Module):
             if i >= mini_batch:
                 break
                 
-            cluster_dict = custer[i]['grouped_indices']
+            cluster_dict = cluster[i]['grouped_indices']
             x = x.squeeze(0) 
             x_norm = F.normalize(x, dim=-1)
-
-            transformed_features_list = []
-            cluster_sizes = [] 
-            cluster_ids = []   
-            cluster_repr_list = [] # 记录簇的宏观表征
+            c = coords[i]
 
             # ==========================================
-            # 1. 提取 Patch 特征并聚合簇特征
+            # 1. 🟢 底层注意力 (Text-to-Raw)：全图地毯式扫描打分
             # ==========================================
+            Q = prototype_features[i].unsqueeze(0)  
+            K_V_raw = x_norm.unsqueeze(0) 
+            
+            _, attn_weights_raw = self.cross_attention(query=Q, key=K_V_raw, value=K_V_raw)
+            weights_raw = attn_weights_raw.squeeze(0)
+            
+            patch_scores_raw = weights_raw.mean(dim=0)
+            if patch_scores_raw.dim() > 1:
+                patch_scores_raw = patch_scores_raw.mean(dim=0)
+
+            # 提前计算全局 PE
+            c_tensor = torch.as_tensor(c, dtype=torch.float32, device=x_norm.device)
+            if c_tensor.dim() == 3:
+                c_tensor = c_tensor.squeeze(0)
+            elif c_tensor.dim() > 2:
+                c_tensor = c_tensor.view(-1, 2)
+                
+            embed_dim = x_norm.size(-1) 
+            global_pe = build_2d_sincos_position_embedding(c_tensor, embed_dim=embed_dim)
+
+            # ==========================================
+            # 2. 🟢 准备原始特征 (提取每个簇的纯净形态学特征)
+            # ==========================================
+            raw_cluster_mean_list = []
+            valid_indices_list = []
+            cluster_target_scores_list = [] 
+
             for cluster_id, cluster_points in cluster_dict.items():
                 if isinstance(cluster_points, tuple):
                     cluster_points = cluster_points[0]
@@ -524,122 +570,480 @@ class QPMIL_VL(nn.Module):
                 else:
                     valid_indices = cluster_points.to(torch.long).to(x_norm.device)
 
-                cluster_input = x_norm[valid_indices].unsqueeze(0) 
-                cluster_output = self.context_encoder(cluster_input) 
-                out_feat = cluster_output.squeeze(0) # [Patch_Num, C]
+                valid_indices_list.append(valid_indices)
                 
-                transformed_features_list.append(out_feat)
-                cluster_sizes.append(out_feat.size(0))
-                cluster_ids.append(cluster_id)
+                # 记录原始特征的均值 (用于入库和初筛)
+                raw_mean = x_norm[valid_indices].mean(dim=0)
+                raw_cluster_mean_list.append(raw_mean)
                 
-                # 聚合当前簇的均值特征 (保留给后续调制使用)
-                cluster_repr = out_feat.mean(dim=0)
-                cluster_repr_list.append(cluster_repr)
-
-            if not transformed_features_list:
-                bag_feature_list.append(torch.zeros((1, prototype_features.size(-1)), device=x.device))
-                continue
+                # 记录该簇的文本相似度得分
+                cluster_raw_scores = patch_scores_raw[valid_indices]
+                cluster_target_scores_list.append(cluster_raw_scores.mean())
                 
-            output_features = torch.cat(transformed_features_list, dim=0) # [Total_patches, C]
-            cluster_features = torch.stack(cluster_repr_list, dim=0)      # [Num_clusters, C]
+            # [Num_Clusters, Embed_dim] 全图所有簇的原始特征均值
+            raw_cluster_features = torch.stack(raw_cluster_mean_list, dim=0) 
+            cluster_target_scores = torch.stack(cluster_target_scores_list)
             
-            # ==========================================
-            # 2. 计算底层 Cross-Attention 的原始得分
-            # ==========================================
-            Q = prototype_features[i].unsqueeze(0)  
-            K_V = output_features.unsqueeze(0)      
-            
-            _, attn_weights = self.cross_attention(query=Q, key=K_V, value=K_V)
-            weights = attn_weights.squeeze(0)
-            
-            patch_scores = weights.mean(dim=0)
-            if patch_scores.dim() > 1:
-                patch_scores = patch_scores.mean(dim=0)
-                
-            # 计算每个簇的“原始平均判别力”
-            scores_per_cluster = torch.split(patch_scores, cluster_sizes)
-            cluster_target_scores = torch.stack([c_scores.mean() for c_scores in scores_per_cluster]) # [Num_clusters]
-            
-            # 找出当前样本中，底层 Attention 最看重的簇
+            # 找出本张图里，文本得分最高（最像病灶）的冠军簇，备用入库
             target_max_prob, target_max_idx = torch.max(cluster_target_scores, dim=0)
 
             # ==========================================
-            # 3. 动量更新学习原型 (仅训练阶段)
+            # 3. 🟢 硬注意力剪枝 (Early Token Pruning)：防止背景污染自注意力
             # ==========================================
+            num_clusters = len(raw_cluster_mean_list)
+            keep_indices = torch.arange(num_clusters, device=x.device) # 默认全保留
+
+            if current_epoch >= build_epochs or is_eval:
+                with torch.no_grad():
+                    valid_size = self.memory_bank.size(0) if self.bank_is_full.item() else self.bank_ptr.item()
+                    if valid_size > 0:
+                        bank_feats = F.normalize(self.memory_bank[:valid_size].to(x.device), dim=-1)
+                        bank_patch_feats = F.normalize(self.patch_memory_bank[:valid_size].to(x.device), dim=-1) 
+                        
+                        # 使用 原始特征 vs 原始记忆库 进行无损检索
+                        raw_features_norm = F.normalize(raw_cluster_features, dim=-1)
+                        
+                        sim_matrix_mean_early = torch.matmul(raw_features_norm, bank_feats.t())
+                        sim_matrix_patch_early = torch.matmul(raw_features_norm, bank_patch_feats.t())
+                        sim_matrix_early = 0.5 * sim_matrix_mean_early + 0.5 * sim_matrix_patch_early
+                        
+                        early_scores = sim_matrix_early.topk(k=min(5, sim_matrix_early.size(1)), dim=1)[0].mean(dim=1)
+                        
+                        # ✂️ 剪枝策略：保留最像病理特征的前 60% 簇，剩下的直接物理删除
+                        keep_ratio = 0.4 
+                        k_keep = max(1, int(num_clusters * keep_ratio))
+                        _, keep_indices = torch.topk(early_scores, k_keep)
+                        keep_indices = keep_indices.sort()[0] # 保持空间顺序不变
+
+            # ==========================================
+            # 4. 🟢 提取幸存特征并进行深度编码 (重量级计算)
+            # ==========================================
+            transformed_features_list = []
+            cluster_sizes = [] 
+            aligned_coords_list = []
+            aligned_patch_scores_list = [] 
+
+            for idx in keep_indices:
+                idx = idx.item()
+                valid_indices = valid_indices_list[idx]
+                
+                cluster_input = x_norm[valid_indices].unsqueeze(0) 
+                pe = global_pe[valid_indices].unsqueeze(0)
+                
+                aligned_coords_list.append(c_tensor[valid_indices])
+                cluster_raw_scores = patch_scores_raw[valid_indices]
+                aligned_patch_scores_list.append(cluster_raw_scores)
+                
+                # 🌟 只有逃过剪枝的精英簇，才能进入昂贵的上下文编码器
+                cluster_output = self.context_encoder(cluster_input + 0.02*pe) 
+                out_feat = cluster_output.squeeze(0) 
+                
+                transformed_features_list.append(out_feat)
+                cluster_sizes.append(out_feat.size(0))
+
+            # 防御机制：如果全图被剪空了，放一个零向量占位
+            if not transformed_features_list:
+                bag_feature_list.append(torch.zeros((1, prototype_features.size(-1)), device=x.device))
+                if i == 0:
+                    self.batch_candidates = []
+                    self.batch_patch_candidates = []
+                    self.batch_candidates.append(None)
+                    self.batch_patch_candidates.append(None)
+                continue
+                
+            output_features = torch.cat(transformed_features_list, dim=0) 
+            aligned_coords = torch.cat(aligned_coords_list, dim=0)
+            patch_scores = torch.cat(aligned_patch_scores_list, dim=0) 
+
+            # ==========================================
+            # 5. 🟢 第二阶段：构建纯正形态学字典 (字典入库)
+            # ==========================================
+            if i == 0:
+                self.batch_candidates = [] 
+                self.batch_patch_candidates = [] 
+                
+            total_patches = x_norm.size(0) 
+            true_baseline = 1.0 / total_patches
+
             if not is_eval:
-                with torch.no_grad(): # 彻底切断梯度
-                    # 提取最高分簇的特征，作为真实的“高判别流形”锚点
-                    top_cluster_feat = cluster_features[target_max_idx].detach() 
-                    top_cluster_feat_norm = F.normalize(top_cluster_feat, dim=0)
+                if warmup_epochs <= current_epoch < build_epochs:
+                    with torch.no_grad(): 
+                        threshold = true_baseline * 1.01
+                         
+                        if target_max_prob > threshold:
+                            # 1. 存入：纯原始均值特征
+                            top_cluster_raw_feat = raw_cluster_features[target_max_idx].detach() 
+                            top_cluster_feat_norm = F.normalize(top_cluster_raw_feat, dim=-1)
+                            self.batch_candidates.append(top_cluster_feat_norm)
+                            
+                            # 2. 存入：真实 Patch 样本的原始特征
+                            valid_indices_for_top = valid_indices_list[target_max_idx]
+                            top_cluster_raw_patches = x_norm[valid_indices_for_top]
+                            top_cluster_raw_scores = patch_scores_raw[valid_indices_for_top]
+                            
+                            max_patch_idx = torch.argmax(top_cluster_raw_scores)
+                            top_patch_raw_feat = top_cluster_raw_patches[max_patch_idx].detach()
+                            top_patch_feat_norm = F.normalize(top_patch_raw_feat, dim=-1)
+                            self.batch_patch_candidates.append(top_patch_feat_norm)
+                        else:
+                            self.batch_candidates.append(None)
+                            self.batch_patch_candidates.append(None)
+                else:
+                    self.batch_candidates.append(None)
+                    self.batch_patch_candidates.append(None)
                     
-                    # 计算这个锚点和 4 个原型的相似度，实行“路由分配” (Routing)
-                    # 让最相似的那个原型去学习它，促使 4 个原型学习不同类型的高判别特征
-                    prototypes_norm = F.normalize(self.learnable_prototypes.to(x.device), dim=-1)
-                    sim_to_protos = torch.matmul(prototypes_norm, top_cluster_feat_norm) # [4]
-                    best_proto_idx = sim_to_protos.argmax()
-                    
-                    # EMA 动量更新 (m 越大，更新越平滑，推荐 0.9 ~ 0.99)
-                    m = 0.99
-                    updated_proto = m * self.learnable_prototypes[best_proto_idx] + (1 - m) * top_cluster_feat
-                    self.learnable_prototypes[best_proto_idx].copy_(updated_proto)
 
             # ==========================================
-            # 4. 基于原型的特征过滤与压制 (Epoch >= 1)
+            # 6. 🟢 第三阶段：基于幸存原始特征的双路协同调制
             # ==========================================
-            with torch.no_grad():
-                # 计算当前所有簇与 4 个判别原型的相似度
-                prototypes_norm = F.normalize(self.learnable_prototypes.to(x.device), dim=-1)
-                cluster_features_norm = F.normalize(cluster_features.detach(), dim=-1)
-                
-                # [Num_clusters, C] @ [C, 4] -> [Num_clusters, 4]
-                sim_matrix = torch.matmul(cluster_features_norm, prototypes_norm.t())
-                
-                # 选出每个簇与“最接近的那个高判别原型”的相似度，作为该簇的“纯度得分”
-                proto_cluster_scores = sim_matrix.max(dim=1)[0] # [Num_clusters]
+            cluster_mask_scores = None 
 
-            # 核心：根据 Epoch 决定是否进行权重压制
-            # 这里 epoch >= 1 代表从第二个 epoch 开始 (0-indexed)
-            if current_epoh >= 1:
-                # 使用带温度系数的 Softmax 制造悬殊差距
-                # temperature 越小，马太效应越强 (高分簇越强，低分簇被压得越狠)，推荐 0.1 - 0.5
-                temperature = 0.2
-                cluster_multiplier = F.softmax(proto_cluster_scores / temperature, dim=0)
+            if current_epoch >= build_epochs or is_eval:
+                with torch.no_grad():
+                    valid_size = self.memory_bank.size(0) if self.bank_is_full.item() else self.bank_ptr.item()
+                    
+                    if valid_size > 0:
+                        bank_feats = F.normalize(self.memory_bank[:valid_size].to(x.device), dim=-1)
+                        bank_patch_feats = F.normalize(self.patch_memory_bank[:valid_size].to(x.device), dim=-1) 
+                        
+                        # 提取幸存下来的精英簇的【原始特征】，用于完美的领域对齐检索
+                        surviving_raw_features = raw_cluster_features[keep_indices]
+                        current_raw_features_norm = F.normalize(surviving_raw_features.detach(), dim=-1)
+                        
+                        # 双路相似度计算
+                        sim_matrix_mean = torch.matmul(current_raw_features_norm, bank_feats.t())
+                        sim_matrix_patch = torch.matmul(current_raw_features_norm, bank_patch_feats.t())
+                        
+                        sim_matrix = 0.5 * sim_matrix_mean + 0.5 * sim_matrix_patch
+                        
+                        k_retrieval = min(5, sim_matrix.size(1)) 
+                        cluster_memory_scores = sim_matrix.topk(k=k_retrieval, dim=1)[0].mean(dim=1)
+                    else:
+                        cluster_memory_scores = torch.zeros(len(cluster_sizes), device=x.device)
+
+                # 生成调制权重 (Soft Modulation)
+                top_k_ratio = 0.3
+                k = max(1, int(len(cluster_sizes) * top_k_ratio))
+                topk_values, topk_indices = torch.topk(cluster_memory_scores, k)
+                cluster_multiplier = torch.zeros_like(cluster_memory_scores)
                 
-                # 将最大乘数缩放到 1.0，保证最高判别簇的得分不受损，而其他簇被按比例压制（如 0.01）
-                cluster_multiplier = cluster_multiplier / cluster_multiplier.max()
+                temperature = 0.5
+                topk_weights = F.softmax(topk_values / temperature, dim=0)
+                topk_weights = topk_weights / topk_weights.max() 
                 
-                # 将簇级的乘数“广播”到每个 Patch 上
+                cluster_multiplier[topk_indices] = topk_weights
                 patch_multiplier_list = [c_mult.expand(c_size) for c_mult, c_size in zip(cluster_multiplier, cluster_sizes)]
                 patch_multiplier = torch.cat(patch_multiplier_list, dim=0)
                 
-                # 🔴 核心操作：调制！用原型算出的纯度，去惩罚/奖励底层 Attention 得分
-                modulated_patch_scores = patch_scores * patch_multiplier
+                cluster_mask_scores = patch_multiplier 
                 
-                if not is_eval:
-                    top_cluster_id = cluster_ids[proto_cluster_scores.argmax().item()]
-                    print(f"  -> [Modulation] Epoch {current_epoh} 激活 | 原型选定最高判别簇: ID {top_cluster_id:<4}")
-                    # print(f"     * 各簇压制乘数分布: {cluster_multiplier.cpu().numpy().round(3)}")
+                alpha = 0.5 
+                soft_patch_multiplier = alpha * patch_multiplier + (1.0 - alpha)
+                modulated_patch_scores = patch_scores * soft_patch_multiplier
             else:
-                # 第一个 Epoch，保持原样，让网络先热身学点基础特征
                 modulated_patch_scores = patch_scores
 
             # ==========================================
-            # 5. Bag-level 特征最终聚合
+            # 绘图模块 (仅在非验证集的第一个 batch 采样保存)
             # ==========================================
-            # 使用调制后的得分进行归一化
+            if not is_eval and i == 0:
+                if not hasattr(self, 'last_plotted_epoch') or self.last_plotted_epoch != current_epoch:
+                    self._plot_wsi_attention(
+                        coords=aligned_coords,
+                        raw_scores=patch_scores,                         
+                        cluster_scores=cluster_mask_scores,              
+                        final_scores=modulated_patch_scores if current_epoch >= build_epochs else None, 
+                        epoch=current_epoch,
+                        save_dir=os.path.join(self.cfg.get('save_result_dir', './'), 'attn_vis')
+                    )
+                    self.last_plotted_epoch = current_epoch
+
+            # ==========================================
+            # 7. 🟢 Bag-level 特征最终聚合
+            # ==========================================
             attn_weights_norm = (modulated_patch_scores / (modulated_patch_scores.sum() + 1e-8)).unsqueeze(-1)
-            bag_feature = torch.sum(output_features * attn_weights_norm, dim=0, keepdim=True) # [1, C]
+            # output_features 是包含上下文信息的深度特征，保留了空间语境
+            bag_feature = torch.sum(output_features * attn_weights_norm, dim=0, keepdim=True) 
             bag_feature_list.append(bag_feature)
             
         # ==========================================
-        # 6. 整合最终输出
+        # 8. 整合最终输出
         # ==========================================
         bag_feature = torch.cat(bag_feature_list, dim=0) 
         bag_feature = F.normalize(bag_feature, dim=-1)
-        bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+        bag_feature = bag_feature.unsqueeze(1) 
         
-        # 彻底告别对齐 Loss，外部只需接收 bag_feature 即可！
         return bag_feature
+    def _plot_wsi_attention(self, coords, raw_scores, cluster_scores, final_scores, epoch, save_dir):
+        """
+        绘制 WSI 的注意力热力图对比
+        支持 Epoch < 3 时的单图模式，以及 Epoch >= 3 时的 1x3 对比图模式。
+        """
+        import os
+        import matplotlib.pyplot as plt
+        
+        # 1. 确保保存目录存在
+        os.makedirs(save_dir, exist_ok=True)
+        
+        # 2. 数据格式转换 (Tensor 转移到 CPU 并转为 Numpy)
+        coords_np = coords.detach().cpu().numpy()
+        raw_np = raw_scores.detach().cpu().numpy()
+        
+        # 3. Epoch < 3 时：原型调制尚未开启，只画出原始交叉注意力
+        if cluster_scores is None or final_scores is None:
+            fig, ax = plt.subplots(figsize=(10, 8))
+            
+            # 🟢 核心修正：去掉了 vmin=0, vmax=1，让 matplotlib 自动适应 Softmax 后的极小分数色带
+            sc = ax.scatter(coords_np[:, 0], coords_np[:, 1], c=raw_np, cmap='Reds', s=50, marker='s')
+            ax.set_title(f'Raw Cross-Attention (Epoch {epoch})', fontsize=16)
+            
+            # 添加颜色条并反转 Y 轴（WSI 坐标系 Y 轴通常是向下的）
+            fig.colorbar(sc, ax=ax)
+            ax.invert_yaxis() 
+            
+            save_path = os.path.join(save_dir, f'epoch_{epoch}_attn_raw.png')
+            plt.savefig(save_path, bbox_inches='tight', dpi=150)
+            plt.close()
+            # print(f"  -> [Vis] Saved single raw attention map to {save_path}")
+            return
+
+        # 4. Epoch >= 3 时：绘制 3 张对比图 (1 行 3 列布局)
+        cluster_np = cluster_scores.detach().cpu().numpy()
+        final_np = final_scores.detach().cpu().numpy()
+
+        # 设置大画布，宽 28，高 8
+        fig, axes = plt.subplots(1, 3, figsize=(28, 8))
+        
+        # ==========================================
+        # 图 1：底层文本交叉注意力 (Raw Cross-Attention)
+        # 目的：展示纯文本指导下的初始倾向。分数可能极低，使用自适应色带。
+        # ==========================================
+        sc0 = axes[0].scatter(coords_np[:, 0], coords_np[:, 1], c=raw_np, cmap='Reds', s=50, marker='s')
+        axes[0].set_title(f'1. Raw Cross-Attention (Epoch {epoch})', fontsize=18)
+        axes[0].invert_yaxis()
+        # fraction 和 pad 用于控制 colorbar 的比例，使其和图片高度对齐
+        fig.colorbar(sc0, ax=axes[0], fraction=0.046, pad=0.04)
+
+        # ==========================================
+        # 图 2：原型筛选出的纯簇热力图 (Selected Clusters)
+        # 目的：展示哪些区域被原型网络选中。因为这里是我们自己生成的乘数权重，
+        # 范围明确是 0 到 1，因此必须保留 vmin=0, vmax=1 固定标尺！并使用蓝色区分。
+        # ==========================================
+        sc1 = axes[1].scatter(coords_np[:, 0], coords_np[:, 1], c=cluster_np, cmap='Blues', s=50, marker='s', vmin=0, vmax=1)
+        axes[1].set_title('2. Selected Clusters by Prototype', fontsize=18)
+        axes[1].invert_yaxis()
+        fig.colorbar(sc1, ax=axes[1], fraction=0.046, pad=0.04)
+
+        # ==========================================
+        # 图 3：最终协同调制后的注意力 (Final Modulated Attention)
+        # 目的：展示图1和图2相乘后的真实分布。为了能看出调制后的高低起伏，
+        # 同样不设 vmin 和 vmax，让色带自适应展现最高关注点。
+        # ==========================================
+        sc2 = axes[2].scatter(coords_np[:, 0], coords_np[:, 1], c=final_np, cmap='Reds', s=50, marker='s')
+        axes[2].set_title('3. Final Modulated Attention', fontsize=18)
+        axes[2].invert_yaxis()
+        fig.colorbar(sc2, ax=axes[2], fraction=0.046, pad=0.04)
+
+        # 紧凑布局并保存
+        plt.tight_layout()
+        save_path = os.path.join(save_dir, f'epoch_{epoch}_attn_comparison.png')
+        plt.savefig(save_path, bbox_inches='tight', dpi=150)
+        plt.close() # 必须 close() 防止内存溢出 OOM
+        # print(f"  -> [Vis] Saved 3-panel attention comparison to {save_path}")
+
+
+
+
+
+    def build_2d_sincos_position_embedding(coords, embed_dim=512, temperature=10000.):
+        """
+        根据输入的 2D 坐标生成绝对的正余弦位置编码。
+        [当前上下文]：用于生成【局部微环境】的相对拓扑位置编码。
+        
+        参数:
+        - coords: [N, 2] 形状的物理坐标 (此时传入的仅为当前簇的局部坐标)
+        - embed_dim: 特征维度 (必须能被 4 整除)
+        """
+        assert embed_dim % 4 == 0, "特征维度必须能被 4 整除"
+        
+        # 1. 计算当前【局部簇】的物理坐标边界
+        coords_min = coords.min(dim=0, keepdim=True)[0]
+        coords_max = coords.max(dim=0, keepdim=True)[0]
+        
+        # 2. 计算当前簇 X 和 Y 方向上的最大物理跨度，作为局部统一的缩放尺
+        max_range = (coords_max - coords_min).max() 
+        
+        # 3. 局部等比例归一化 (将当前微环境映射到 [0, 2π] 空间)
+        # 加上 1e-5 防止 max_range 为 0 (例如簇内只有一个 Patch 时)
+        coords_norm = (coords - coords_min) / (max_range + 1e-5) 
+        coords_norm = coords_norm * 2 * math.pi 
+        
+        x, y = coords_norm[:, 0], coords_norm[:, 1]
+        
+        # 4. 生成频率项
+        dim_t = torch.arange(embed_dim // 4, dtype=torch.float32, device=coords.device)
+        dim_t = temperature ** (2 * dim_t / (embed_dim // 2))
+        
+        # 5. 计算正余弦
+        pos_x = x.unsqueeze(1) / dim_t
+        pos_y = y.unsqueeze(1) / dim_t
+        
+        pos_x = torch.stack((pos_x.sin(), pos_x.cos()), dim=2).flatten(1) # [N, embed_dim // 2]
+        pos_y = torch.stack((pos_y.sin(), pos_y.cos()), dim=2).flatten(1) # [N, embed_dim // 2]
+        
+        # 6. 拼接 x 和 y 的编码
+        pe = torch.cat((pos_x, pos_y), dim=1) # [N, embed_dim]
+        return pe
+
+
+    # def _get_bag_feature(self, x_list, indices, mini_batch, coords, cluster, is_eval):
+    #     """
+    #     Self-Modulated Global Aggregation
+    #     无原型网络版本。完全聚焦于【局部微环境的相对拓扑结构】，独立计算各簇位置编码。
+    #     配合温度 Softmax 制造乘数，对低分簇进行全图范围的注意力压制。
+    #     """
+    #     # ==========================================
+    #     # 0. 提取文本原型特征 (主干网络用)
+    #     # ==========================================
+    #     embedding, tokenized_prompts = self.prompt_learner(indices, mini_batch)
+    #     prototype_features = self.text_encoder(embedding, tokenized_prompts)
+    #     prototype_features = F.normalize(prototype_features, dim=-1)
+    #     prototype_features = prototype_features.view(mini_batch, self.cfg['match_size'], -1) # [MB, match_size, C]
+
+    #     bag_feature_list = []
+        
+    #     for i, x in enumerate(x_list):
+    #         if i >= mini_batch:
+    #             break
+                
+    #         cluster_dict = cluster[i]['grouped_indices']
+    #         x = x.squeeze(0) 
+    #         x_norm = F.normalize(x, dim=-1)
+    #         c = coords[i] # [N, 2]
+
+    #         # ==========================================
+    #         # 1. 坐标张量预处理
+    #         # ==========================================
+    #         c_tensor = torch.as_tensor(c, dtype=torch.float32, device=x_norm.device)
+            
+    #         # 消除 coords 可能附带的多余 Batch 维度
+    #         if c_tensor.dim() == 3:
+    #             c_tensor = c_tensor.squeeze(0)
+    #         elif c_tensor.dim() > 2:
+    #             c_tensor = c_tensor.view(-1, 2)
+
+    #         transformed_features_list = []
+    #         cluster_sizes = [] 
+    #         cluster_ids = []   
+
+    #         # ==========================================
+    #         # 2. 提取 Patch 特征并聚合局部簇特征
+    #         # ==========================================
+    #         for cluster_id, cluster_points in cluster_dict.items():
+    #             if isinstance(cluster_points, tuple):
+    #                 cluster_points = cluster_points[0]
+                    
+    #             if not isinstance(cluster_points, torch.Tensor):
+    #                 valid_indices = torch.tensor([
+    #                     p.item() if isinstance(p, torch.Tensor) else p for p in cluster_points
+    #                 ], dtype=torch.long, device=x_norm.device)
+    #             else:
+    #                 valid_indices = cluster_points.to(torch.long).to(x_norm.device)
+
+    #             cluster_input = x_norm[valid_indices].unsqueeze(0) # [1, N_v, C]
+    #             embed_dim = cluster_input.size(-1)
+                
+    #             # 🟢 核心变更：提取当前簇的局部坐标，并独立生成相对 PE
+    #             cluster_coords = c_tensor[valid_indices] 
+    #             cluster_pe = build_2d_sincos_position_embedding(cluster_coords, embed_dim=embed_dim)
+    #             pe = cluster_pe.unsqueeze(0) # [1, N_v, C]
+                
+    #             # 将相对 PE 注入到当前簇的微环境特征中
+    #             cluster_output = self.context_encoder(cluster_input + pe) 
+    #             out_feat = cluster_output.squeeze(0) # [Patch_Num, C]
+                
+    #             transformed_features_list.append(out_feat)
+    #             cluster_sizes.append(out_feat.size(0))
+    #             cluster_ids.append(cluster_id)
+
+    #         # 极端情况防范：如果当前样本没有提取出任何有效特征
+    #         if not transformed_features_list:
+    #             # 加上 1e-6 避免后续 normalize 时引发全零或 NaN 风险
+    #             empty_feature = torch.zeros((1, prototype_features.size(-1)), device=x.device) + 1e-6
+    #             bag_feature_list.append(empty_feature)
+    #             continue
+                
+    #         output_features = torch.cat(transformed_features_list, dim=0) # [Total_patches, C]
+            
+    #         # ==========================================
+    #         # 3. 计算底层 Cross-Attention 的原始得分
+    #         # ==========================================
+    #         Q = prototype_features[i].unsqueeze(0)  
+    #         K_V = output_features.unsqueeze(0)      
+            
+    #         _, attn_weights = self.cross_attention(query=Q, key=K_V, value=K_V)
+    #         weights = attn_weights.squeeze(0)
+            
+    #         patch_scores = weights.mean(dim=0)
+    #         if patch_scores.dim() > 1:
+    #             patch_scores = patch_scores.mean(dim=0)
+                
+    #         # ==========================================
+    #         # 4. 自适应注意力调制 (Self-Modulation) - Top-3 版本
+    #         # ==========================================
+    #         scores_per_cluster = torch.split(patch_scores, cluster_sizes)
+    #         cluster_target_scores = torch.stack([c_scores.mean() for c_scores in scores_per_cluster]) # [Num_clusters]
+            
+    #         # 🔴 1. 动态确定 K 值（防范极小切片簇数不足 3 个的情况）
+    #         K = min(3, cluster_target_scores.size(0))
+            
+    #         # 🔴 2. 找到得分最高的 K 个簇的索引和值
+    #         topk_vals, topk_indices = torch.topk(cluster_target_scores, k=K)
+            
+    #         # 🔴 3. 构建 Mask：将 Top-K 以外的簇的得分设为负无穷 (-inf)
+    #         masked_scores = torch.full_like(cluster_target_scores, float('-inf'))
+    #         masked_scores[topk_indices] = cluster_target_scores[topk_indices]
+            
+    #         # 🔴 4. 计算 Masked Softmax
+    #         # 此时只有 Top-3 的簇会参与 Softmax 分配，其余 -inf 的 exp() 结果直接为 0
+    #         temperature = 0.2
+    #         cluster_multiplier = F.softmax(masked_scores / temperature, dim=0)
+            
+    #         # 让 Top-1 的乘数依然保持为 1.0，Top-2 和 Top-3 根据得分差按比例保留（比如 0.8, 0.4）
+    #         cluster_multiplier = cluster_multiplier / cluster_multiplier.max()
+            
+    #         # 🟢 5. [强烈建议] 残差保底：防止非 Top-3 的簇发生“梯度断裂”
+    #         # 给未入选的簇保留 5% 的微弱注意力，既压制了噪声，又保留了微环境上下文
+    #         base_ratio = 0.05 
+    #         cluster_multiplier = base_ratio + (1 - base_ratio) * cluster_multiplier
+            
+    #         # 将簇级的乘数“广播”到每个 Patch 上
+    #         patch_multiplier_list = [c_mult.expand(c_size) for c_mult, c_size in zip(cluster_multiplier, cluster_sizes)]
+    #         patch_multiplier = torch.cat(patch_multiplier_list, dim=0)
+            
+    #         # 调制原始得分
+    #         modulated_patch_scores = patch_scores * patch_multiplier
+
+    #         if not is_eval:
+    #             print(f" [Self-Modulation] 样本 {i} | Top-{K} 簇 ID: {cluster_ids[topk_indices[0].item()]} (1st), {cluster_ids[topk_indices[1].item()] if K>1 else '-'} (2nd)")
+    #             # print(f" 乘数分布: {cluster_multiplier.detach().cpu().numpy().round(3)}") # 调试时可开启
+
+    #         # ==========================================
+    #         # 5. 全局加权聚合 (Global Aggregation)
+    #         # ==========================================
+    #         attn_weights_norm = (modulated_patch_scores / (modulated_patch_scores.sum() + 1e-8)).unsqueeze(-1)
+    #         bag_feature = torch.sum(output_features * attn_weights_norm, dim=0, keepdim=True) # [1, C]
+            
+    #         bag_feature_list.append(bag_feature)
+            
+    #     # ==========================================
+    #     # 6. 整合最终输出
+    #     # ==========================================
+    #     bag_feature = torch.cat(bag_feature_list, dim=0) 
+    #     bag_feature = F.normalize(bag_feature, dim=-1)
+    #     bag_feature = bag_feature.unsqueeze(1) # [MB, 1, C]
+        
+    #     return bag_feature
     def _compute_class_sim_loss(self, enhanced_class_feature): # class similarity loss
         features = enhanced_class_feature[0]
         n_cls = features.shape[0]
@@ -718,6 +1122,51 @@ class QPMIL_VL(nn.Module):
         # ortho_loss = (diff ** 2).mean()
 
         return ortho_loss
+    def commit_to_memory_bank(self, is_correct_list):
+        """
+        在获得预测结果并与标签比对后调用，双队列同步入库。
+        """
+        if not hasattr(self, 'batch_candidates') or not self.batch_candidates:
+            return
+
+        added_count = 0  # 🟢 [新增] 记录本次真正成功入库的特征数量
+
+        with torch.no_grad():
+            # 🟢 增加打包：同时遍历预测结果、均值候选、真实Patch候选
+            for is_correct, feat_mean, feat_patch in zip(is_correct_list, self.batch_candidates, self.batch_patch_candidates):
+                
+                if is_correct and feat_mean is not None and feat_patch is not None:
+                    ptr = self.bank_ptr.item()
+                    
+                    # 同步写入双库
+                    self.memory_bank[ptr] = feat_mean
+                    self.patch_memory_bank[ptr] = feat_patch # 🟢 写入真实样本库
+                    
+                    self.bank_ptr[0] = (ptr + 1) % self.memory_bank.size(0)
+                    if ptr + 1 == self.memory_bank.size(0):
+                        self.bank_is_full[0] = True
+                        
+                    added_count += 1  # 入库成功，计数加1
+                        
+        # ==========================================
+        # 🟢 [新增] 打印队列状态信息 (仅在有数据入库时打印，防止刷屏)
+        # ==========================================
+        if True:
+            total_capacity = self.memory_bank.size(0)
+            current_ptr = self.bank_ptr.item()
+            is_full = self.bank_is_full.item()
+            
+            # 计算当前实际有效的数据量 (如果满了就是满容量，没满就是指针位置)
+            valid_size = total_capacity if is_full else current_ptr
+            fill_ratio = (valid_size / total_capacity) * 100
+            
+            print(f"[Memory Bank] 本次批次入库 {added_count} 组精英特征.")
+            print(f"  -> 当前库容量: {valid_size}/{total_capacity} ({fill_ratio:.1f}%) | 指针位置: {current_ptr} | 是否已满: {is_full}")
+
+        # 结算完毕，清空候选区
+        self.batch_candidates.clear()
+        self.batch_patch_candidates.clear()
+    
 
     def forward(self, x_list, coords=None,custer=None, is_eval=False):
         """
@@ -737,9 +1186,26 @@ class QPMIL_VL(nn.Module):
         """
         mini_batch = len(x_list)
 
-        # Vision Branch (QPMIL)
-        indices, matching_loss = self._query_prototype_pool(x_list, mini_batch, is_eval) # Prototype Pool [MB, match_size]
-        bag_feature = self._get_bag_feature(x_list, indices, mini_batch, coords=coords,custer=custer, is_eval=is_eval) # Prototype-guided Aggregation  [MB, 1, C]
+        # 1. 在执行前同步 GPU
+        torch.cuda.synchronize()
+        start_pool = time.perf_counter()
+
+        # 执行原型池匹配
+        indices, matching_loss = self._query_prototype_pool(x_list, mini_batch, is_eval)
+
+        # 2. 在操作完成后同步 GPU，确保计算已完成
+        torch.cuda.synchronize()
+        end_pool = time.perf_counter()
+
+        # 3. 测量包特征提取
+        start_bag = time.perf_counter()
+        bag_feature = self._get_bag_feature(x_list, indices, mini_batch, coords=coords, cluster=custer, is_eval=is_eval)
+        torch.cuda.synchronize()
+        end_bag = time.perf_counter()
+
+        print(f"--- Vision Branch 耗时分析 ---")
+        print(f"原型池匹配耗时: {end_pool - start_pool:.4f} 秒")
+        print(f"包特征聚合耗时: {end_bag - start_bag:.4f} 秒")
 
         # Language Branch (CFE)
         enhanced_class_feature = self.tunable_v_learner(self.prompt_learner.class_ensemble_feature) # Tunable Vector [num_cls, C]

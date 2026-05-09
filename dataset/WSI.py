@@ -2,16 +2,73 @@ from torch.utils.data import Dataset
 import torch
 import os.path as osp
 import h5py
-import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from scipy.spatial import cKDTree
-
-import torch
-import numpy as np
+import time
+import random
+import pandas as pd
 from scipy.spatial import cKDTree
+from torch import Tensor
+def retrieve_from_table_clf(patient_ids, table_path, ret=None, level='slide', shuffle=False,
+    processing_table=None, pid_column='patient_id'):
+    """Get info from table, oriented to classification tasks"""
+    assert level in ['slide', 'patient']
+    if ret is None:
+        if level == 'patient':
+            ret = ['pid', 'pid2sid', 'pid2label']  # for patient-level task
+        else:
+            ret = ['sid', 'sid2pid', 'sid2label']  # for slide-level task
+    for r in ret:
+        assert r in ['pid', 'sid', 'pid2sid', 'sid2pid', 'pid2label', 'sid2label']
 
+    df = pd.read_csv(table_path, dtype={pid_column: str})
+    assert_columns = [pid_column, 'pathology_id', 'label']
+    for c in assert_columns:
+        assert c in df.columns
+    if processing_table is not None and callable(processing_table):
+        df = processing_table(df)
+
+    pid2loc = dict()
+    for i in df.index:
+        _p = df.loc[i, pid_column]
+        if _p in patient_ids:
+            if _p in pid2loc:
+                pid2loc[_p].append(i)
+            else:
+                pid2loc[_p] = [i]
+
+    pid, sid = list(), list()
+    pid2sid, pid2label, sid2pid, sid2label = dict(), dict(), dict(), dict()
+    for p in patient_ids:
+        if p not in pid2loc:
+            print('[Warning] Patient ID {} is not found in table {}.'.format(p, table_path))
+            continue
+        pid.append(p)
+        for _i in pid2loc[p]:
+            _pid, _sid, _label = df.loc[_i, assert_columns].to_list()
+            if _pid in pid2sid:
+                pid2sid[_pid].append(_sid)
+            else:
+                pid2sid[_pid] = [_sid]
+            if _pid not in pid2label:
+                pid2label[_pid] = _label
+
+            sid.append(_sid)
+            sid2pid[_sid] = _pid
+            sid2label[_sid] = _label
+
+    if shuffle:
+        if level == 'patient':
+            pid = random.shuffle(pid)
+        else:
+            sid = random.shuffle(sid)
+
+    res = []
+    for r in ret:
+        res.append(eval(r))
+    return res
 def spatial_neighbor_aggregation(features, coords, k=8, method='mean'):
     """
     Args:
@@ -63,6 +120,60 @@ def spatial_neighbor_aggregation(features, coords, k=8, method='mean'):
     output = features + 0.5 * agg_feats
     
     return output
+def read_patch_data_1(path: str, dtype: str='torch', key='features'):
+    r"""Read patch data from path.
+
+    Args:
+        path (string): Read data from path.
+        dtype (string): Type of return data, default `torch`.
+        key (string): Key of return data, default 'features'.
+    """
+    assert dtype in ['numpy', 'torch']
+    ext = osp.splitext(path)[1]
+
+    if ext == '.h5':
+        with h5py.File(path, 'r') as hf:
+            pdata = hf[key][:]
+    elif ext == '.pt':
+        pdata = torch.load(path, map_location=torch.device('cpu'))
+    elif ext == '.npy':
+        pdata = np.load(path)
+    else:
+        raise ValueError(f'Not support {ext}')
+    
+    if isinstance(pdata, np.ndarray) and dtype == 'torch':
+        return torch.from_numpy(pdata)
+    elif isinstance(pdata, Tensor) and dtype == 'numpy':
+        return pdata.numpy()
+    else:
+        return pdata
+def read_patch_data_2(path: str, dtype: str='torch', key='features'):
+    r"""Read patch data from path.
+
+    Args:
+        path (string): Read data from path.
+        dtype (string): Type of return data, default `torch`.
+        key (string): Key of return data, default 'features'.
+    """
+    assert dtype in ['numpy', 'torch']
+    ext = osp.splitext(path)[1]
+
+    if ext == '.h5':
+        with h5py.File(path, 'r') as hf:
+            pdata = hf[key][:]
+    elif ext == '.pt':
+        pdata = torch.load(path, map_location=torch.device('cpu'))
+    elif ext == '.npy':
+        pdata = np.load(path)
+    else:
+        raise ValueError(f'Not support {ext}')
+    
+    if isinstance(pdata, np.ndarray) and dtype == 'torch':
+        return torch.from_numpy(pdata)
+    elif isinstance(pdata, Tensor) and dtype == 'numpy':
+        return pdata.numpy()
+    else:
+        return pdata
 
 class WSIClf(Dataset):
     # 1. 修改：增加 coord_path 参数
@@ -73,9 +184,10 @@ class WSIClf(Dataset):
         self.read_format = feat_format
         self.coord_path = coord_path  # 2. 保存坐标文件夹路径
         self.path_cluster = path_culster
+       
 
         info = ['sid', 'sid2pid', 'sid2label', 'pid2label']
-        from .data_utils import retrieve_from_table_clf
+        
         self.sids, self.sid2pid, self.sid2label, self.pid2label = retrieve_from_table_clf(
             patient_ids, table_path, ret=info, level='slide')
 
@@ -83,30 +195,39 @@ class WSIClf(Dataset):
         return len(self.sids)
 
     def __getitem__(self, index):
+        
+        start_t = time.perf_counter()
+
         sid = self.sids[index]
         pid = self.sid2pid[sid]
         label = self.sid2label[sid]
         
-        index = torch.Tensor([index]).to(torch.int)
-        label = torch.Tensor([label]).to(torch.long)
+        index_t = torch.Tensor([index]).to(torch.int)
+        label_t = torch.Tensor([label]).to(torch.long)
 
+        # --------------------------------------------------
+        # 1. 测量读取 feats 的时间
+        t1 = time.perf_counter()
         full_path = osp.join(self.read_path, sid + '.' + self.read_format)
-        from .data_utils import read_patch_data
-        feats = read_patch_data(full_path, dtype='torch').to(torch.float)
+        # 注意：确保已将 from .data_utils import read_patch_data 移到文件头部
+        feats = read_patch_data_1(full_path, dtype='torch').to(torch.float)
         
-        # ==========================================
-        # 3. 新增：读取对应 .h5 坐标
-        # ==========================================
-       
-        # 拼接路径：coord_path/slide_id.h5
-        # 如果你的文件名是 slide_id.svs.h5，请改为: sid + '.svs.h5'
+        # --------------------------------------------------
+        # 2. 测量读取 h5 coords 的时间
+        t2 = time.perf_counter()
         h5_path = osp.join(self.coord_path, sid + '.h5')
-        cluster_path = osp.join(self.path_cluster, sid + '_cluster.pt')
         with h5py.File(h5_path, 'r') as f:
-            # CLAM 生成的 key 固定为 'coords'
             coords = torch.from_numpy(f['coords'][:]).float()
-        # feats = spatial_neighbor_aggregation(feats,coords=coords)
-        cluster = read_patch_data(cluster_path, dtype='torch')
+            
+        # --------------------------------------------------
+        # 3. 测量读取 cluster 的时间
+        t3 = time.perf_counter()
+        cluster_path = osp.join(self.path_cluster, sid + '_cluster.pt')
+        cluster = torch.load(cluster_path, map_location=torch.device('cpu'))
+        t4 = time.perf_counter()
 
-        # 4. 修改：返回 4 个值
-        return index, feats, label, coords,cluster
+        # 打印单次调用的具体耗时
+        print(f"[Slide {sid}] GetItem 总耗时: {t4-start_t:.4f}s | "
+              f"Feats: {t2-t1:.4f}s | Coords: {t3-t2:.4f}s | Cluster: {t4-t3:.4f}s")
+
+        return index_t, feats, label_t, coords, cluster

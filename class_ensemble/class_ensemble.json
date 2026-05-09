@@ -2,6 +2,18 @@
     "0": {
         "_comment": "adapted from CONCH: https://github.com/mahmoodlab/CONCH",
         "classnames": {
+             "tcga_lung": {
+                "LUAD": [
+                    "lung adenocarcinoma",
+                    "adenocarcinoma of the lung",
+                    "LUAD"
+                ],
+                "LUSC": [
+                    "lung squamous cell carcinoma",
+                    "squamous cell carcinoma of the lung",
+                    "LUSC"
+                ]
+            },
             "tcga_rcc": {
                 
                 "CCRCC": [
@@ -25,18 +37,7 @@
 
 
             },
-            "tcga_lung": {
-                "LUAD": [
-                    "lung adenocarcinoma",
-                    "adenocarcinoma of the lung",
-                    "LUAD"
-                ],
-                "LUSC": [
-                    "lung squamous cell carcinoma",
-                    "squamous cell carcinoma of the lung",
-                    "LUSC"
-                ]
-            },
+           
             
             
             
