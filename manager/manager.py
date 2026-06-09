@@ -1,1008 +1,1157 @@
-import torch
-import torch.nn as nn
 import os.path as osp
-import wandb
-from types import SimpleNamespace
-from torch.optim import Adam, lr_scheduler
-from torch import Tensor
-from torch.nn.functional import softmax
-import pandas as pd
-import re
-import ast
-import openpyxl
+import random
+import sys
 import time
-from utils import get_device, BinClf_Evaluator, MultiClf_Evaluator, get_loss_function, get_init_key_frequency, mkdir_if_missing, get_current_ensemble_classes, rename_keys, check_feature_distribution, plot_key_matching_heatmap, get_current_eval_dataloader
-from models.conch import create_model_from_pretrained
-from models import freeze_weight, set_tunable_v, QPMIL_VL, EarlyStopping
-from dataset import get_data_loaders, get_sids
+from types import SimpleNamespace
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-import math
+import wandb
+from torch.optim import Adam, lr_scheduler
 
-# ==========================================
-# 1. 基础单元：Manifold Residual Block
-# ==========================================
-class MRBlock(nn.Module):
-    """
-    流形残差块：通过固定随机投影(Anchor)保护几何结构，
-    通过可训练的低秩路径(LRP)适应特定任务。
-    """
-    def __init__(self, in_features, out_features, r=64, bias=True):
-        super().__init__()
-        self.r = r
-        
-        # 路径 A: 几何锚点 (冻结)
-        self.anchor = nn.Linear(in_features, out_features, bias=False)
-        nn.init.kaiming_uniform_(self.anchor.weight, a=math.sqrt(5))
-        self.anchor.weight.requires_grad = False 
-        
-        # 路径 B: 低秩残差路径 (可训练)
-        self.w2 = nn.Linear(in_features, r, bias=False)  # 降维
-        self.act = nn.GELU()
-        self.w1 = nn.Linear(r, out_features, bias=False) # 升维
-        
-        # 初始化 w1 为零，确保起始状态模型等同于随机投影
-        nn.init.zeros_(self.w1.weight)
-        
-        self.bias = nn.Parameter(torch.zeros(out_features)) if bias else None
-
-    def forward(self, x):
-        path_a = self.anchor(x)
-        path_b = self.w1(self.act(self.w2(x)))
-        out = path_a + path_b
-        return out + self.bias if self.bias is not None else out
+from dataset import get_data_loaders, get_sids
+from models import QPMIL_VL, freeze_weight
+from models.conch import create_model_from_pretrained
+from utils import (
+    BinClf_Evaluator,
+    MultiClf_Evaluator,
+    get_current_ensemble_classes,
+    get_device,
+    get_loss_function,
+    mkdir_if_missing,
+    rename_keys,
+)
 
 
-# ==========================================
-# 2. 核心算子：MR + Nystrom Attention
-# ==========================================
-class MR_NystromAttention(nn.Module):
-    """
-    结合了流形保护(MR)与线性复杂度近似(Nystrom)的注意力机制。
-    适用于超长序列（如 MIL 中的大 Bag）。
-    """
-    def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64, num_landmarks=64):
-        super().__init__()
-        self.head_dim = embed_dim // num_heads
-        self.num_heads = num_heads
-        self.num_landmarks = num_landmarks
-        
-        # 使用 MRBlock 进行投影
-        self.q_proj = MRBlock(embed_dim, embed_dim, r=r)
-        self.k_proj = MRBlock(embed_dim, embed_dim, r=r)
-        self.v_proj = MRBlock(embed_dim, embed_dim, r=r)
-        self.out_proj = MRBlock(embed_dim, embed_dim, r=r)
-        
-        self.dropout = nn.Dropout(dropout)
+class TeeStream:
+    """Write text to both the console stream and a log file."""
 
-    def iterative_inv(self, mat, n_iter=6):
-        """ 迭代法计算矩阵逆的近似 """
-        I = torch.eye(mat.size(-1), device=mat.device)
-        V = mat.transpose(-2, -1) / (torch.norm(mat, p=1) * torch.norm(mat, p=float('inf')))
-        for _ in range(n_iter):
-            V = 2 * V - V @ mat @ V
-        return V
+    def __init__(self, console_stream, file_stream):
+        self.console_stream = console_stream
+        self.file_stream = file_stream
 
-    def forward(self, query, key, value):
-        B, L, D = query.size()
-        H, m = self.num_heads, self.num_landmarks
+    def write(self, text):
+        self.console_stream.write(text)
+        self.file_stream.write(text)
 
-        # 1. 投影与维度转换 [B, H, L, head_D]
-        q = self.q_proj(query).view(B, L, H, self.head_dim).transpose(1, 2)
-        k = self.k_proj(key).view(B, L, H, self.head_dim).transpose(1, 2)
-        v = self.v_proj(value).view(B, L, H, self.head_dim).transpose(1, 2)
+    def flush(self):
+        self.console_stream.flush()
+        self.file_stream.flush()
 
-        # 2. 选取地标点 (Landmarks)
-        seg_len = max(1, L // m)
-        q_landmarks = F.avg_pool2d(q, kernel_size=(seg_len, 1), stride=(seg_len, 1))
-        k_landmarks = F.avg_pool2d(k, kernel_size=(seg_len, 1), stride=(seg_len, 1))
-
-        # 3. 计算 Nystrom 近似
-        # 计算核心组件：A(L, m), B(m, m), C(m, L)
-        scale = 1.0 / math.sqrt(self.head_dim)
-        A = torch.softmax(torch.matmul(q, k_landmarks.transpose(-2, -1)) * scale, dim=-1)
-        B_mat = torch.softmax(torch.matmul(q_landmarks, k_landmarks.transpose(-2, -1)) * scale, dim=-1)
-        C = torch.softmax(torch.matmul(q_landmarks, k.transpose(-2, -1)) * scale, dim=-1)
-
-        # 4. 矩阵求逆与合并
-        B_inv = self.iterative_inv(B_mat)
-        # 计算 (A * B_inv * C) * V
-        context = A @ B_inv @ (C @ v)
-
-        # 5. 还原形状并投影输出
-        context = context.transpose(1, 2).contiguous().view(B, L, D)
-        return self.out_proj(context), None
+    def isatty(self):
+        return self.console_stream.isatty()
 
 
-# ==========================================
-# 3. 组合层：MR-Nystrom Transformer Layer
-# ==========================================
-class MR_NystromTransformerLayer(nn.Module):
-    """
-    完整的 Transformer 编码层，包含 Nystrom 注意力和 MR 化的 FFN。
-    修复了参数兼容性问题。
-    """
-    def __init__(self, d_model=512, nhead=4, dim_feedforward=1024, dropout=0.15, r=64, num_landmarks=64):
-        super().__init__()
-        self.self_attn = MR_NystromAttention(d_model, nhead, dropout, r, num_landmarks)
-        
-        self.linear1 = MRBlock(d_model, dim_feedforward, r=r)
-        self.linear2 = MRBlock(dim_feedforward, d_model, r=r)
-        
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.dropout_attn = nn.Dropout(dropout)
-        self.dropout_ffn = nn.Dropout(dropout)
-        self.act = nn.GELU()
+class EarlyStopper:
+    """Track a scalar validation metric and stop after patience epochs without improvement."""
 
-    # 关键点：必须包含 src_mask 和 src_key_padding_mask 参数
-    def forward(self, x, src_mask=None, src_key_padding_mask=None):
-        """
-        参数:
-            x: 输入序列 [Batch, Seq, Dim]
-            src_mask: 序列掩码 (PyTorch Encoder 会传入)
-            src_key_padding_mask: Padding 掩码 (PyTorch Encoder 会传入)
-        """
-        # 1. 注意力支路 (Pre-Norm)
-        residual = x
-        x = self.norm1(x)
-        
-        # 注意：目前的 Nystrom 实现未显式处理 mask，先透传输入
-        # 如果需要处理长短不一的 Bag，后续需在 MR_NystromAttention 中实现 mask 逻辑
-        x, _ = self.self_attn(x, x, x) 
-        
-        x = residual + self.dropout_attn(x)
-        
-        # 2. FFN 支路
-        residual = x
-        x = self.norm2(x)
-        x = self.linear2(self.act(self.linear1(x)))
-        x = residual + self.dropout_ffn(x)
-        
-        return x
-class MR_MultiheadAttention(nn.Module):
-    # 🌟 [修改] __init__ 增加 temperature 参数，默认设为 0.05
-    def __init__(self, embed_dim=512, num_heads=4, dropout=0.15, r=64, temperature=0.05):
-        super().__init__()
-        self.embed_dim = embed_dim
-        self.num_heads = num_heads
-        self.head_dim = embed_dim // num_heads
-        assert self.head_dim * num_heads == self.embed_dim, "embed_dim 必须能被 num_heads 整除"
+    def __init__(self, patience=8, warmup=0, min_delta=1e-4, verbose=True):
+        self.patience = int(patience)
+        self.warmup = int(warmup)
+        self.min_delta = float(min_delta)
+        self.verbose = bool(verbose)
+        self.best_metric = None
+        self.best_epoch = None
+        self.bad_epochs = 0
+        self.should_stop = False
 
-        self.temperature = temperature # 🌟 [新增] 保存温度值
+    def step(self, epoch, metric):
+        metric = float(metric)
+        if epoch <= self.warmup:
+            if self.verbose:
+                print(f"[early stop] warmup epoch {epoch}/{self.warmup}, metric={metric:.6f}")
+            return False
 
-        # 核心：使用 MRBlock 替代线性投影，保护流形
-        self.q_proj = MRBlock(embed_dim, embed_dim, r=r)
-        self.k_proj = MRBlock(embed_dim, embed_dim, r=r)
-        self.v_proj = MRBlock(embed_dim, embed_dim, r=r)
-        self.out_proj = MRBlock(embed_dim, embed_dim, r=r)
-        
-        self.dropout = nn.Dropout(dropout)
+        improved = self.best_metric is None or metric < self.best_metric - self.min_delta
+        if improved:
+            self.best_metric = metric
+            self.best_epoch = epoch
+            self.bad_epochs = 0
+            if self.verbose:
+                print(f"[early stop] improved: metric={metric:.6f}, best_epoch={epoch}")
+        else:
+            self.bad_epochs += 1
+            if self.verbose:
+                print(
+                    f"[early stop] no improvement: metric={metric:.6f}, "
+                    f"best={self.best_metric:.6f}, bad_epochs={self.bad_epochs}/{self.patience}"
+                )
 
-    def forward(self, query, key, value):
-        # query shape: [B, L_q, D] -> 比如原型 [1, 4, 512]
-        # key shape:   [B, L_k, D] -> 比如 Bag [1, 138, 512]
-        B, L_q, _ = query.size()
-        _, L_k, _ = key.size()
-        H = self.num_heads
+        self.should_stop = self.bad_epochs >= self.patience
+        return self.should_stop
 
-        # 1. 线性映射并分头
-        q = self.q_proj(query).view(B, L_q, H, self.head_dim).transpose(1, 2)
-        k = self.k_proj(key).view(B, L_k, H, self.head_dim).transpose(1, 2)
-        v = self.v_proj(value).view(B, L_k, H, self.head_dim).transpose(1, 2)
 
-        # 2. 计算注意力分数 [B, H, L_q, L_k]
-        scale = 1.0 / math.sqrt(self.head_dim)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-        
-        # ==========================================
-        # 🌟 [核心修复]：施加额外的温度缩放 (Temperature Scaling)
-        # ==========================================
-        # 原本 scores 之间的差异极小，除以一个很小的值（如 0.05），
-        # 相当于把差异放大了 20 倍！再经过 Softmax 的指数放大，就能形成明显的波峰。
-        scores = scores / self.temperature
-        
-        attn_weights = torch.softmax(scores, dim=-1)
-        attn_weights = self.dropout(attn_weights)
-
-        # 3. 聚合 Value [B, H, L_q, head_dim]
-        attn_output = torch.matmul(attn_weights, v)
-        
-        # 4. 拼接多头并经过最终的 MRBlock
-        attn_output = attn_output.transpose(1, 2).contiguous().view(B, L_q, self.embed_dim)
-        out = self.out_proj(attn_output)
-
-        return out, attn_weights.mean(dim=1)
 class Manager(object):
+    """Train and evaluate a single-task ROI graph MIL model."""
+
     def __init__(self, cfg):
         self.cfg = cfg
-
-        self.device = get_device(cfg['cuda_id'])
-
-        if cfg['base_model_arch'] == 'CONCH':
-            self.base_model, _ = create_model_from_pretrained("conch_ViT-B-16", checkpoint_path=cfg['conch_ckpt_path'], device=self.device)
-            self.base_model.eval()
-            self.base_model.dtype = self.base_model.logit_scale.dtype
-            self.embedding_dim = self.base_model.text.ln_final.weight.shape[0] # D_e: embedding dimension of E_txt
-            self.feature_dim = self.base_model.visual.proj_contrast.shape[1] # D_f: output feature dimension of encoder E_img and E_txt
-        else:
-            raise NotImplementedError("Please specify a valid architecture.")
-        freeze_weight(self.base_model, cfg['base_model_arch'])
+        if "save_result_dir" not in self.cfg:
+            self.cfg["save_result_dir"] = self.cfg.get("result_dir", "results")
+        self.device = get_device(cfg["cuda_id"])
+        self.base_model = self._build_base_model()
         self.dtype = self.base_model.dtype
 
-        self.writer = None
+        self.data_loader = None
+        self.sids = None
 
+        self.loss_function = get_loss_function(cfg["loss_function"])
+        self.b_evaluator = BinClf_Evaluator()
+        self.m_evaluator = MultiClf_Evaluator()
+        self.run_timestamp = self._resolve_run_timestamp()
+        self.run_result_dir = osp.join(self.cfg["save_result_dir"], f"run_{self.run_timestamp}")
+
+        self.current_dataset = None
+        self.current_seed = None
+        self.current_save_result_dir = None
+        self.current_ensemble_classes = None
         self.model = None
         self.optimizer = None
         self.lr_scheduler = None
         self.early_stop = None
+        self.writer = None
+        self.high_loss_log_path = None
+        self.epoch_metric_log_path = None
+        self.batch_metric_log_path = None
+        self.batch_curve_dir = None
+        self.roi_plot_dir = None
+        self.roi_debug_log_path = None
+        self.roi_plot_count = 0
+        self.seed_log_path = None
+        self.seed_log_file = None
+        self.stdout_original = sys.stdout
+        self.stderr_original = sys.stderr
+        self.high_loss_print_count = 0
+        self.global_batch_step = 0
+        self.epoch_batch_curves = {}
+        self.seed_test_results = []
 
-        self.b_evaluator = BinClf_Evaluator()
-        self.m_evaluator = MultiClf_Evaluator()
+    def _resolve_run_timestamp(self):
+        for key in ["run_timestamp", "current_time", "time", "timestamp"]:
+            value = self.cfg.get(key, None)
+            if value not in [None, ""]:
+                return str(value).replace(" ", "_").replace(":", "-")
+        return time.strftime("%Y%m%d_%H%M%S")
 
-        self.loss_function = get_loss_function(cfg['loss_function'])
-        print('[setup] loss function:', cfg['loss_function'])
+    def _build_base_model(self):
+        if self.cfg["base_model_arch"] != "CONCH":
+            raise NotImplementedError("Only CONCH is currently supported.")
+        base_model, _ = create_model_from_pretrained(
+            "conch_ViT-B-16",
+            checkpoint_path=self.cfg["conch_ckpt_path"],
+            device=self.device,
+        )
+        base_model.eval()
+        base_model.dtype = base_model.logit_scale.dtype
+        freeze_weight(base_model, self.cfg["base_model_arch"])
+        return base_model
 
-        self.current_dataset = None
-        self.current_save_result_dir = None
-        self.current_ensemble_classes = None
+    def _cfg_list_value(self, key, default, index=0):
+        value = self.cfg.get(key, default)
+        if isinstance(value, (list, tuple)):
+            return value[min(index, len(value) - 1)]
+        return value
 
-        self.data_loader = get_data_loaders(cfg)
+    def _build_model(self):
+        self.model = QPMIL_VL(
+            cfg=self.cfg,
+            base_model=self.base_model,
+            device=self.device,
+            current_ensemble_classes=self.current_ensemble_classes,
+        ).to(self.device)
+        return self.model
+
+    def _build_optimizer(self):
+        if self.cfg["opt_name"] != "adam":
+            raise NotImplementedError("Only Adam is currently supported.")
+        opt_cfg = SimpleNamespace(
+            lr=self.cfg["adam_lr"],
+            weight_decay=self.cfg["adam_weight_decay"],
+            eps=self.cfg["adam_eps"],
+        )
+        self.optimizer = Adam(
+            self.model.parameters(),
+            lr=opt_cfg.lr,
+            weight_decay=opt_cfg.weight_decay,
+            eps=opt_cfg.eps,
+        )
+        print("[setup] optimizer:", opt_cfg)
+
+    def _build_lr_scheduler(self):
+        if self.cfg["lrs_name"] != "ReduceLROnPlateau":
+            raise NotImplementedError("Only ReduceLROnPlateau is currently supported.")
+        self.lr_scheduler = lr_scheduler.ReduceLROnPlateau(
+            self.optimizer,
+            mode=self.cfg["lrs_mode"],
+            factor=self.cfg["lrs_factor"],
+            patience=self._cfg_list_value("lrs_patience", 3),
+            threshold=self.cfg["lrs_threshold"],
+            threshold_mode=self.cfg["lrs_threshold_mode"],
+            verbose=self.cfg["lrs_verbose"],
+        )
+
+    def _build_early_stopping(self):
+        self.early_stop = EarlyStopper(
+            warmup=self.cfg.get("es_warmup", 0),
+            patience=self._cfg_list_value("es_patience", 8),
+            verbose=self.cfg.get("es_verbose", True),
+            min_delta=self.cfg.get("es_threshold", 1e-4),
+        )
+
+    def _setup_run(self, dataset_name, seed):
+        self.current_seed = int(seed)
+        self.cfg["data_split_seed"] = self.current_seed
+        self._set_random_seed(self.current_seed)
+        self.data_loader = get_data_loaders(self.cfg)
         self.sids = get_sids(self.data_loader)
-        # 1. 定义 Context Encoder (Transformer)
-        # 1. 定义 Context Encoder (Transformer)
-        r_val = 64 
-        
-        # 1. 替换 Context Encoder (仅包装一层我们手写的 Layer)
-        encoder_layer = MR_NystromTransformerLayer(
-    d_model=512, 
-    nhead=4, 
-    dim_feedforward=512, 
-    dropout=0.4, 
-    r=r_val, 
-    num_landmarks=64
-)
 
-        # 构建多层 Encoder
-        self.context_encoder = nn.TransformerEncoder(
-            encoder_layer, 
-            num_layers=1
-        ).to(self.device)
-        # 1. 定义标准的 Multihead Cross-Attention 模块
-        # 在定义 cross_attention 的地方加上 temperature 参数
-        self.cross_attention = MR_MultiheadAttention(
-            embed_dim=512, 
-            num_heads=4, 
-            dropout=0.15, 
-            r=r_val,
-            temperature=0.2  # 🌟 [新增] 控制注意力尖锐程度的核心枢纽
-        ).to(self.device)
-        
-        # 加载特征 (建议加上 .to(self.dtype) 保持数据精度一致)
-        # loaded_features = torch.load('/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/models/v_center_features_2.pt').to(self.device).to(self.dtype)
-        
-       
-       
+        self.current_dataset = dataset_name
+        self.current_save_result_dir = osp.join(self.run_result_dir, dataset_name, f"seed_{self.current_seed}")
+        mkdir_if_missing(self.current_save_result_dir)
+        mkdir_if_missing(osp.join(self.current_save_result_dir, "model_ckpts"))
+        self._start_seed_log()
+        self.current_ensemble_classes = get_current_ensemble_classes(self.cfg, dataset_name)
 
-        
-        self.learnable_prototypes = None
-        
+        project_name, group_name, run_name = self._build_wandb_names(dataset_name)
+        print(
+            f"[wandb] project={project_name}, group={group_name}, run={run_name}, "
+            f"mode={self.cfg.get('wandb_mode', 'online')}"
+        )
+        self.writer = wandb.init(
+            project=project_name,
+            group=group_name,
+            name=run_name,
+            job_type=f"seed_{self.current_seed}",
+            tags=[dataset_name, f"seed_{self.current_seed}", self.run_timestamp],
+            dir=self.current_save_result_dir,
+            config=self.cfg,
+            mode=self.cfg.get("wandb_mode", "online"),
+            reinit=True,
+        )
+        wandb.define_metric("epoch")
+        wandb.define_metric("train_epoch/*", step_metric="epoch")
+        wandb.define_metric("val_epoch/*", step_metric="epoch")
+        wandb.define_metric("test_epoch/*", step_metric="epoch")
+        wandb.define_metric("train_batch/batch_global")
+        wandb.define_metric("train_batch/*", step_metric="train_batch/batch_global")
+        self._setup_high_loss_logger()
+        self._setup_epoch_metric_logger()
+        self._setup_batch_metric_logger()
+        self._setup_batch_curve_logger()
+        self._setup_roi_debug_logger()
+        self.global_batch_step = 0
+        self.epoch_batch_curves = {}
+        self.roi_plot_count = 0
 
-        # 2. (可选) 打印出来，就像你打印 key 和 prompt 一样，确认结构
-        print('[setup] Context Encoder initialized:\n{}'.format(self.context_encoder))
-        
-        # 3. 配置优化器 (这是最关键的一步)
-        if cfg['opt_name'] == 'adam':
-            # 初始化 key 和 prompt (保持你原有的代码)
-            self.key = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, self.feature_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
-            self.prompt = nn.ParameterList([nn.Parameter(0.02 * torch.randn(1, cfg['prompt_length'], self.embedding_dim, dtype=self.dtype, device=self.device)) for _ in range(cfg['pool_size'])])
-            
-            self.learnable_prototypes = nn.Parameter(
-    0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
-)
-            self.base_learnable_prototypes = nn.Parameter(
-    0.02 * torch.randn(4, 512, dtype=self.dtype, device=self.device)
-)
-            # 初始化 Tunable Vector (保持你原有的代码)
-            self.tunable_v = nn.ParameterList([nn.Parameter(torch.zeros(class_num, self.feature_dim, dtype=self.dtype, device=self.device)) for class_num in cfg['dataset_subtype_num']])
-            prototype_lr = cfg['adam_lr'] * 0.1
-            # ==========================================
-            # [核心修改] 把所有东西塞进参数组列表，并过滤冻结权重
-            # ==========================================
-            param_groups = [
-                {'params': self.key},
-                {'params': self.prompt},
-                {'params': self.tunable_v,'lr':cfg['adam_lr'] },
-                
-                # # [新增] 将你的原型特征加入优化器，使其可以在训练中微调！
-                # {'params':self.learnable_prototypes},
-                # {'params':self.base_learnable_prototypes},
-                
-                # [修改点]：只将 requires_grad 为 True 的参数传给优化器
-                # 这样就能完美避开 MRBlock 里面被冻结的 Geometric Anchor 权重
-                {'params': filter(lambda p: p.requires_grad, self.context_encoder.parameters())},
-                {'params': filter(lambda p: p.requires_grad, self.cross_attention.parameters())}
-            ]
+        self._build_model()
+        self._build_optimizer()
+        self._build_lr_scheduler()
+        self._build_early_stopping()
+        self._print_trainable_parameters()
 
-            self.optimizer = torch.optim.Adam(
-                param_groups, 
-                lr=cfg['adam_lr'], 
-                weight_decay=cfg['adam_weight_decay'],
-                eps=cfg['adam_eps']
-            )
-            print('[setup] Optimizer created. Including ContextEncoder params and Learnable Prototypes.')
-            
-        else:
-            raise NotImplementedError('Invalid optimizer')
+    def _print_trainable_parameters(self):
+        total = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        print(f"[setup] trainable parameters: {total:,} ({total / 1e6:.2f}M)")
 
-        self.train_key_frequency = get_init_key_frequency(cfg)
-        self.val_key_frequency = get_init_key_frequency(cfg)
+    def _set_random_seed(self, seed):
+        random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
 
-        self.sum_test_acc = 0
-        self.test_acc = []
-    def count_trainable_parameters(self,optimizer):
-        total_params = 0
-        print("\n" + "="*50)
-        print("🔥 Trainable Parameter Breakdown:")
-        for i, param_group in enumerate(optimizer.param_groups):
-            group_params = sum(p.numel() for p in param_group['params'] if p.requires_grad)
-            total_params += group_params
-            print(f"Group {i} params: {group_params:,}")
-            
-        print("-" * 50)
-        print(f"Total Trainable Parameters: {total_params:,} ({total_params / 1e6:.2f} M)")
-        print("="*50 + "\n")
-    
+    def _start_seed_log(self):
+        self._stop_seed_log()
+        self.seed_log_path = osp.join(self.current_save_result_dir, "log.txt")
+        self.seed_log_file = open(self.seed_log_path, "w", encoding="utf-8")
+        sys.stdout = TeeStream(self.stdout_original, self.seed_log_file)
+        sys.stderr = TeeStream(self.stderr_original, self.seed_log_file)
+        print("=" * 100)
+        print(f"[seed log] path={self.seed_log_path}")
+        print(f"[seed log] dataset={self.current_dataset}, seed={self.current_seed}, timestamp={self.run_timestamp}")
+        print("=" * 100)
+
+    def _stop_seed_log(self):
+        if self.seed_log_file is None:
+            return
+        try:
+            print("=" * 100)
+            print(f"[seed log] closed: {self.seed_log_path}")
+            print("=" * 100)
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            sys.stdout = self.stdout_original
+            sys.stderr = self.stderr_original
+            self.seed_log_file.close()
+            self.seed_log_file = None
+            self.seed_log_path = None
+
     def incre_train(self):
-        self.count_trainable_parameters(self.optimizer)
-        for dataset_name in self.cfg['dataset_names']:
-            self.cfg['task_num'] += 1
-            print('[train] Task: {}, Dataset: {}'.format(self.cfg['task_num'], dataset_name))
+        """Compatibility entry point. Runs seed experiments sequentially in one process."""
+        mkdir_if_missing(self.run_result_dir)
+        seeds = self._get_training_seeds()
+        print(f"[run] timestamp={self.run_timestamp}, seeds={seeds}")
+        for dataset_name in self.cfg["dataset_names"]:
+            for seed in seeds:
+                try:
+                    self._setup_run(dataset_name, seed)
+                    self._run_training()
+                    if self.cfg.get("load_best_ckpt", True):
+                        best_path = osp.join(self.current_save_result_dir, "model_ckpts", "best.pth")
+                        if osp.exists(best_path):
+                            self.model.load_state_dict(torch.load(best_path, map_location=self.device)["model"])
 
-            self.current_dataset = dataset_name
-            self.current_save_result_dir = osp.join(self.cfg['save_result_dir'], dataset_name+'-task'+str(self.cfg['task_num']))
-            mkdir_if_missing(self.current_save_result_dir)
-            self.current_ensemble_classes = get_current_ensemble_classes(self.cfg, self.current_dataset)
-            print('[infor] Current dataset: {}'.format(self.current_dataset))
-            print('[infor] Current save result dir: {}'.format(self.current_save_result_dir))
-            print('[infor] Current ensemble classes: {}'.format(self.current_ensemble_classes))
+                    final_results = self._eval_final_splits(dataset_name, seed)
+                    if "test" in final_results:
+                        wandb.summary.update(rename_keys(final_results["test"], "test_summary", sep="/"))
+                finally:
+                    if self.writer is not None:
+                        wandb.finish()
+                        self.writer = None
+                    self._stop_seed_log()
 
-            # wandb writer
-            project_name = 'QPMIL-VL_' + self.cfg['save_result_dir'].split('/')[1] + '_' + self.cfg['save_result_dir'].split('/')[2]
-            run_name = self.cfg['save_result_dir'].split('/')[-1] + '-' + dataset_name + '-task' + str(self.cfg['task_num'])
-            self.writer = wandb.init(project=project_name, name=run_name, dir=self.current_save_result_dir, config=self.cfg, reinit=True)
-            print('[setup] Wandb writer construction completed')
+        self._write_seed_test_summary()
 
-            # model
-            set_tunable_v(self.tunable_v, self.cfg['task_num']) # Only the tunable vectors of the current dataset classes are trained.
-            self.model = QPMIL_VL(self.cfg, self.base_model,
-                                  self.device, self.key,self.prompt, 
-                                  self.tunable_v,self.learnable_prototypes,self.base_learnable_prototypes,self.current_ensemble_classes, 
-                                  self.train_key_frequency,self.context_encoder,self.cross_attention)
-            print('[setup] Model construction completed')
+    def _get_training_seeds(self):
+        if "data_split_seeds" in self.cfg and self.cfg["data_split_seeds"] is not None:
+            return [int(seed) for seed in self.cfg["data_split_seeds"]]
+        seed_start = int(self.cfg.get("seed_start", 1))
+        num_seeds = int(self.cfg.get("num_seeds", 10))
+        return list(range(seed_start, seed_start + num_seeds))
 
-            # optimizer
-            if self.cfg['opt_name'] == 'adam':
-                cfg_optimizer = SimpleNamespace(opt=self.cfg['opt_name'], weight_decay=self.cfg['adam_weight_decay'],
-                                                lr=self.cfg['adam_lr'], opt_eps=self.cfg['adam_eps'], opt_betas=None,
-                                                momentum=None)
-                self.optimizer = Adam(self.model.parameters(), lr=cfg_optimizer.lr,
-                                      weight_decay=cfg_optimizer.weight_decay, eps=cfg_optimizer.opt_eps)
+    def _eval_final_splits(self, dataset_name, seed):
+        results = {}
+        for split in ["val", "test"]:
+            if split not in self.data_loader[dataset_name]:
+                print(f"[final eval] split={split} not found, skipped.")
+                continue
+
+            cltor = self.eval_model(self.model, self.data_loader[dataset_name][split], split=split)
+            split_results = self._eval_and_print(cltor, name=split, at_epoch="final")
+            results[split] = split_results
+
+            if split == "test":
+                self._record_seed_test_result(dataset_name, seed, split_results)
+
+        return results
+
+    def _get_batch_sample_names(self, idx_collector, dataset_split="train"):
+        try:
+            idx_tensor = torch.cat(idx_collector, dim=0).detach().cpu().view(-1)
+            idx_list = [int(x.item()) for x in idx_tensor]
+            dataset = self.data_loader[self.current_dataset][dataset_split].dataset
+            if hasattr(dataset, "sids"):
+                return [dataset.sids[i] for i in idx_list]
+        except Exception:
+            pass
+        return None
+
+    def _select_val_roi_plot_targets(self, loader):
+        sample_count = int(
+            self.cfg.get(
+                "roi_seed_plot_samples_per_epoch",
+                self.cfg.get("roi_seed_plot_max_samples_per_seed", 10),
+            )
+        )
+        if sample_count <= 0:
+            return set(), set()
+
+        current_epoch = int(self.cfg.get("current_epoch", 0))
+        rng = random.Random((int(self.current_seed) + 1) * 1000003 + current_epoch)
+        dataset = getattr(loader, "dataset", None)
+        if dataset is not None and hasattr(dataset, "sids"):
+            sample_names = [str(name) for name in dataset.sids]
+            if sample_names:
+                return set(rng.sample(sample_names, k=min(sample_count, len(sample_names)))), set()
+
+        try:
+            batch_count = len(loader)
+        except TypeError:
+            batch_count = 0
+        if batch_count <= 0:
+            return set(), set()
+        return set(), set(rng.sample(range(1, batch_count + 1), k=min(sample_count, batch_count)))
+
+    def _build_wandb_names(self, dataset_name):
+        base_project = self.cfg.get("wandb_project", "ROI-Graph-MIL")
+        record_prefix = self.cfg.get("wandb_record_prefix", "train")
+        group_name = self.cfg.get("wandb_group", f"{record_prefix}_{self.run_timestamp}")
+        run_prefix = self.cfg.get("wandb_run_name", dataset_name)
+        run_name = f"{run_prefix}_{dataset_name}_seed{self.current_seed}"
+        return base_project, group_name, run_name
+
+    def _setup_high_loss_logger(self):
+        self.high_loss_print_count = 0
+        self.high_loss_log_path = osp.join(self.current_save_result_dir, "high_loss_samples.tsv")
+        if not self.cfg.get("enable_high_loss_logging", True):
+            return
+
+        header = "\t".join(
+            [
+                "epoch",
+                "seed",
+                "batch",
+                "sample_name",
+                "label",
+                "pred",
+                "pred_confidence",
+                "classification_loss",
+                "total_loss",
+            ]
+        )
+        with open(self.high_loss_log_path, "w", encoding="utf-8") as f:
+            f.write(header + "\n")
+
+    def _setup_epoch_metric_logger(self):
+        self.epoch_metric_log_path = osp.join(self.current_save_result_dir, "epoch_metrics.tsv")
+        header = "\t".join(["run_timestamp", "dataset", "seed", "epoch", "split", "metric", "value"])
+        with open(self.epoch_metric_log_path, "w", encoding="utf-8") as f:
+            f.write(header + "\n")
+
+    def _setup_batch_metric_logger(self):
+        self.batch_metric_log_path = osp.join(self.current_save_result_dir, "batch_metrics.tsv")
+        header = "\t".join(
+            [
+                "run_timestamp",
+                "dataset",
+                "seed",
+                "epoch",
+                "batch_in_epoch",
+                "batch_global",
+                "total_loss",
+                "classification_loss",
+                "prototype_separation_loss",
+                "class_separation_loss",
+                "roi_size_loss",
+                "roi_overlap_loss",
+            ]
+        )
+        with open(self.batch_metric_log_path, "w", encoding="utf-8") as f:
+            f.write(header + "\n")
+
+    def _setup_batch_curve_logger(self):
+        self.batch_curve_dir = osp.join(self.current_save_result_dir, "batch_curve_plots")
+        mkdir_if_missing(self.batch_curve_dir)
+
+    def _setup_roi_debug_logger(self):
+        self.roi_plot_dir = osp.join(self.current_save_result_dir, "roi_seed_plots")
+        mkdir_if_missing(self.roi_plot_dir)
+        self.roi_debug_log_path = osp.join(self.current_save_result_dir, "roi_debug.tsv")
+        header = "\t".join(
+            [
+                "run_timestamp",
+                "dataset",
+                "seed",
+                "epoch",
+                "batch",
+                "sample_name",
+                "num_regions",
+                "total_patches",
+                "seed_indices",
+                "seed_region_patch_counts",
+                "seed_scores",
+                "roi_patch_counts",
+                "roi_patch_ratios",
+                "roi_to_seed_patch_ratios",
+                "roi_extra_patch_counts",
+                "roi_selected_region_counts",
+                "roi_mean_mask_weights",
+                "union_patch_count",
+                "union_patch_ratio",
+                "plot_path",
+            ]
+        )
+        with open(self.roi_debug_log_path, "w", encoding="utf-8") as f:
+            f.write(header + "\n")
+
+    def _unwrap_batched_value(self, value):
+        if isinstance(value, (list, tuple)) and len(value) == 1:
+            value = value[0]
+        if isinstance(value, torch.Tensor) and value.dim() > 0 and value.size(0) == 1:
+            value = value.squeeze(0)
+        return value
+
+    def _unwrap_cluster_item(self, cluster_item):
+        if isinstance(cluster_item, (list, tuple)) and len(cluster_item) == 1:
+            return cluster_item[0]
+        return cluster_item
+
+    def _to_cpu_tensor(self, value, dtype=None):
+        value = self._unwrap_batched_value(value)
+        tensor = torch.as_tensor(value)
+        if dtype is not None:
+            tensor = tensor.to(dtype=dtype)
+        return tensor.detach().cpu()
+
+    def _log_epoch_metrics(self, split, epoch, results):
+        if self.epoch_metric_log_path is None:
+            return
+
+        rows = []
+        for metric, value in results.items():
+            rows.append(
+                "\t".join(
+                    [
+                        str(self.run_timestamp),
+                        str(self.current_dataset),
+                        str(self.current_seed),
+                        str(epoch),
+                        str(split),
+                        str(metric),
+                        f"{float(value):.8f}",
+                    ]
+                )
+            )
+
+        with open(self.epoch_metric_log_path, "a", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
+
+    def _log_batch_metrics(self, i_batch, clf_loss, total_loss, loss_dict):
+        if self.batch_metric_log_path is None:
+            return
+
+        current_epoch = int(self.cfg.get("current_epoch", 0))
+        row = "\t".join(
+            [
+                str(self.run_timestamp),
+                str(self.current_dataset),
+                str(self.current_seed),
+                str(current_epoch),
+                str(i_batch),
+                str(self.global_batch_step),
+                f"{float(total_loss.detach().item()):.8f}",
+                f"{float(clf_loss.detach().item()):.8f}",
+                f"{float(loss_dict['prototype_separation_loss'].detach().item()):.8f}",
+                f"{float(loss_dict['class_separation_loss'].detach().item()):.8f}",
+                f"{float(loss_dict['roi_size_loss'].detach().item()):.8f}",
+                f"{float(loss_dict['roi_overlap_loss'].detach().item()):.8f}",
+            ]
+        )
+        with open(self.batch_metric_log_path, "a", encoding="utf-8") as f:
+            f.write(row + "\n")
+
+    def _cache_batch_curve_point(self, i_batch, clf_loss, total_loss):
+        current_epoch = int(self.cfg.get("current_epoch", 0))
+        if current_epoch not in self.epoch_batch_curves:
+            self.epoch_batch_curves[current_epoch] = {
+                "batch": [],
+                "classification_loss": [],
+                "total_loss": [],
+            }
+
+        self.epoch_batch_curves[current_epoch]["batch"].append(int(i_batch))
+        self.epoch_batch_curves[current_epoch]["classification_loss"].append(float(clf_loss.detach().item()))
+        self.epoch_batch_curves[current_epoch]["total_loss"].append(float(total_loss.detach().item()))
+
+    def _log_batch_curve_figure(self, current_epoch):
+        if not self.cfg.get("enable_batch_curve_plot", True):
+            return
+        if self.batch_curve_dir is None or len(self.epoch_batch_curves) == 0:
+            return
+
+        max_epochs = int(self.cfg.get("batch_curve_max_epochs", 12))
+        epochs = sorted(self.epoch_batch_curves.keys())
+        if max_epochs > 0:
+            epochs = epochs[-max_epochs:]
+
+        for metric_name in ["classification_loss", "total_loss"]:
+            fig, ax = plt.subplots(figsize=(10, 6))
+            for epoch in epochs:
+                curve = self.epoch_batch_curves[epoch]
+                if len(curve["batch"]) == 0:
+                    continue
+                ax.plot(
+                    curve["batch"],
+                    curve[metric_name],
+                    linewidth=1.2,
+                    alpha=0.9,
+                    label=f"epoch {epoch}",
+                )
+
+            ax.set_title(f"{metric_name} by batch within each epoch")
+            ax.set_xlabel("batch in epoch")
+            ax.set_ylabel(metric_name)
+            ax.grid(True, alpha=0.25)
+            ax.legend(loc="best", fontsize=8)
+            fig.tight_layout()
+
+            save_path = osp.join(self.batch_curve_dir, f"{metric_name}_through_epoch_{current_epoch:03d}.png")
+            fig.savefig(save_path, dpi=160, bbox_inches="tight")
+            wandb.log(
+                {
+                    f"train_batch_curve/{metric_name}": wandb.Image(save_path),
+                    "epoch": int(current_epoch),
+                }
+            )
+            plt.close(fig)
+
+    def _format_float_list(self, values):
+        return ",".join(f"{float(v):.6f}" for v in values)
+
+    def _format_int_list(self, values):
+        return ",".join(str(int(v)) for v in values)
+
+    def _record_and_plot_roi_debug(
+        self,
+        i_batch,
+        sample_names,
+        coords,
+        clusters,
+        feature_dict,
+        split="train",
+        plot_sample_names=None,
+        plot_batch_indices=None,
+    ):
+        if not self.cfg.get("enable_roi_debug_logging", True):
+            return
+        roi_debug_list = feature_dict.get("roi_debug", []) if isinstance(feature_dict, dict) else []
+        if not roi_debug_list:
+            return
+
+        current_epoch = int(self.cfg.get("current_epoch", 0))
+        for local_idx, roi_debug in enumerate(roi_debug_list):
+            sample_name = None
+            if sample_names is not None and local_idx < len(sample_names):
+                sample_name = str(sample_names[local_idx])
+            if sample_name is None:
+                sample_name = str(roi_debug.get("sample_name", f"sample_{local_idx}"))
+
+            seed_indices = self._to_cpu_tensor(roi_debug["seed_indices"], dtype=torch.long).view(-1)
+            region_sizes = self._to_cpu_tensor(roi_debug["region_sizes"], dtype=torch.long).view(-1)
+            roi_patch_counts = self._to_cpu_tensor(roi_debug["roi_patch_counts"], dtype=torch.float32).view(-1)
+            roi_patch_ratios = self._to_cpu_tensor(roi_debug["roi_patch_ratios"], dtype=torch.float32).view(-1)
+            seed_scores = self._to_cpu_tensor(roi_debug.get("seed_scores", []), dtype=torch.float32).view(-1)
+            roi_to_seed_patch_ratios = self._to_cpu_tensor(
+                roi_debug.get("roi_to_seed_patch_ratios", []), dtype=torch.float32
+            ).view(-1)
+            roi_extra_patch_counts = self._to_cpu_tensor(
+                roi_debug.get("roi_extra_patch_counts", []), dtype=torch.float32
+            ).view(-1)
+            roi_selected_region_counts = self._to_cpu_tensor(
+                roi_debug.get("roi_selected_region_counts", []), dtype=torch.float32
+            ).view(-1)
+            roi_mean_mask_weights = self._to_cpu_tensor(
+                roi_debug.get("roi_mean_mask_weights", []), dtype=torch.float32
+            ).view(-1)
+            seed_region_sizes = region_sizes[seed_indices.clamp(min=0, max=max(region_sizes.numel() - 1, 0))]
+
+            plot_path = ""
+            if self.cfg.get("enable_roi_seed_plot", True) and split == "val":
+                should_plot = False
+                if plot_sample_names is not None and sample_name in plot_sample_names:
+                    should_plot = True
+                elif plot_batch_indices is not None and i_batch in plot_batch_indices:
+                    should_plot = True
+
+                if should_plot:
+                    coords_item = coords[local_idx] if isinstance(coords, (list, tuple)) and local_idx < len(coords) else coords
+                    cluster_item = clusters[local_idx] if isinstance(clusters, (list, tuple)) and local_idx < len(clusters) else clusters
+                    plot_path = self._plot_one_roi_debug(
+                        sample_name=sample_name,
+                        i_batch=i_batch,
+                        coords_item=coords_item,
+                        cluster_item=cluster_item,
+                        roi_debug=roi_debug,
+                        split=split,
+                    )
+                    if plot_path:
+                        self.roi_plot_count += 1
+
+            row = "\t".join(
+                [
+                    str(self.run_timestamp),
+                    str(self.current_dataset),
+                    str(self.current_seed),
+                    str(current_epoch),
+                    str(i_batch),
+                    sample_name,
+                    str(int(roi_debug.get("num_regions", region_sizes.numel()))),
+                    str(int(roi_debug.get("total_patches", int(region_sizes.sum().item())))),
+                    self._format_int_list(seed_indices.tolist()),
+                    self._format_int_list(seed_region_sizes.tolist()),
+                    self._format_float_list(seed_scores.tolist()),
+                    self._format_float_list(roi_patch_counts.tolist()),
+                    self._format_float_list(roi_patch_ratios.tolist()),
+                    self._format_float_list(roi_to_seed_patch_ratios.tolist()),
+                    self._format_float_list(roi_extra_patch_counts.tolist()),
+                    self._format_float_list(roi_selected_region_counts.tolist()),
+                    self._format_float_list(roi_mean_mask_weights.tolist()),
+                    f"{float(roi_debug.get('union_patch_count', 0.0)):.6f}",
+                    f"{float(roi_debug.get('union_patch_ratio', 0.0)):.6f}",
+                    plot_path,
+                ]
+            )
+            with open(self.roi_debug_log_path, "a", encoding="utf-8") as f:
+                f.write(row + "\n")
+
+    def _plot_one_roi_debug(self, sample_name, i_batch, coords_item, cluster_item, roi_debug, split="val"):
+        try:
+            coords_tensor = self._to_cpu_tensor(coords_item, dtype=torch.float32).view(-1, 2)
+            cluster_item = self._unwrap_cluster_item(cluster_item)
+            if not isinstance(cluster_item, dict):
+                return ""
+
+            patch_indices = self._to_cpu_tensor(cluster_item["patch_indices"], dtype=torch.long).view(-1)
+            region_sizes = self._to_cpu_tensor(cluster_item["region_sizes"], dtype=torch.long).view(-1)
+            seed_indices = self._to_cpu_tensor(roi_debug["seed_indices"], dtype=torch.long).view(-1)
+            roi_masks = self._to_cpu_tensor(roi_debug.get("roi_masks", []), dtype=torch.float32)
+            if roi_masks.dim() == 1:
+                roi_masks = roi_masks.unsqueeze(0)
+            roi_fusion_weights = self._to_cpu_tensor(
+                roi_debug.get("roi_fusion_weights", []), dtype=torch.float32
+            ).view(-1)
+
+            if coords_tensor.numel() == 0 or patch_indices.numel() == 0 or region_sizes.numel() == 0:
+                return ""
+            if roi_masks.numel() == 0:
+                return ""
+            if int(patch_indices.max().item()) >= coords_tensor.size(0):
+                return ""
+
+            selected_roi_index = int(roi_debug.get("selected_roi_index", 0))
+            if roi_fusion_weights.numel() > 0:
+                selected_roi_index = int(torch.argmax(roi_fusion_weights).item())
+            selected_roi_index = max(0, min(selected_roi_index, roi_masks.size(0) - 1))
+            roi_mask = roi_masks[selected_roi_index].view(-1)
+            if roi_mask.numel() != region_sizes.numel():
+                return ""
+
+            region_ptr = torch.cat(
+                [
+                    torch.zeros(1, dtype=torch.long),
+                    torch.cumsum(region_sizes, dim=0),
+                ]
+            )
+
+            seed_patch_indices = []
+            selected_seed_indices = seed_indices[selected_roi_index : selected_roi_index + 1]
+            for seed_idx in selected_seed_indices.tolist():
+                seed_idx = int(seed_idx)
+                if 0 <= seed_idx < region_sizes.numel():
+                    start = int(region_ptr[seed_idx].item())
+                    end = int(region_ptr[seed_idx + 1].item())
+                    seed_patch_indices.append(patch_indices[start:end])
+            if seed_patch_indices:
+                seed_patch_indices = torch.cat(seed_patch_indices, dim=0)
+                seed_coords = coords_tensor[seed_patch_indices]
             else:
-                raise NotImplementedError('Invalid optimizer')
-            print("[setup] optimizer:", cfg_optimizer)
+                seed_coords = torch.empty((0, 2), dtype=torch.float32)
 
-            # lr_scheduler
-            cfg_lr_scheduler = SimpleNamespace(name=self.cfg['lrs_name'], mode=self.cfg['lrs_mode'],
-                                               factor=self.cfg['lrs_factor'],
-                                               patience=self.cfg['lrs_patience'][self.cfg['task_num'] - 1],
-                                               threshold=self.cfg['lrs_threshold'],
-                                               threshold_mode=self.cfg['lrs_threshold_mode'],
-                                               verbose=self.cfg['lrs_verbose'])
-            if cfg_lr_scheduler.name == 'ReduceLROnPlateau':
-                self.lr_scheduler = lr_scheduler.ReduceLROnPlateau(self.optimizer, mode=cfg_lr_scheduler.mode,
-                                                                   factor=cfg_lr_scheduler.factor,
-                                                                   patience=cfg_lr_scheduler.patience,
-                                                                   threshold=cfg_lr_scheduler.threshold,
-                                                                   threshold_mode=cfg_lr_scheduler.threshold_mode,
-                                                                   verbose=cfg_lr_scheduler.verbose)
+            roi_threshold = float(self.cfg.get("roi_plot_mask_threshold", 0.35))
+            selected_regions = torch.nonzero(roi_mask >= roi_threshold, as_tuple=False).view(-1)
+            if selected_regions.numel() == 0 and roi_mask.numel() > 0:
+                k = min(int(self.cfg.get("roi_plot_min_regions", 5)), roi_mask.numel())
+                _, selected_regions = torch.topk(roi_mask, k=k, largest=True, sorted=False)
+
+            roi_patch_indices = []
+            roi_patch_weights = []
+            for region_idx in selected_regions.tolist():
+                region_idx = int(region_idx)
+                if 0 <= region_idx < region_sizes.numel():
+                    start = int(region_ptr[region_idx].item())
+                    end = int(region_ptr[region_idx + 1].item())
+                    region_patch_indices = patch_indices[start:end]
+                    roi_patch_indices.append(region_patch_indices)
+                    roi_patch_weights.append(torch.full((region_patch_indices.numel(),), float(roi_mask[region_idx].item())))
+
+            if roi_patch_indices:
+                roi_patch_indices = torch.cat(roi_patch_indices, dim=0)
+                roi_patch_weights = torch.cat(roi_patch_weights, dim=0)
+                roi_coords = coords_tensor[roi_patch_indices]
             else:
-                raise NotImplementedError('Invalid lr scheduler')
-            print("[setup] lr_scheduler:", cfg_lr_scheduler)
+                roi_coords = torch.empty((0, 2), dtype=torch.float32)
+                roi_patch_weights = torch.empty((0,), dtype=torch.float32)
 
-            # early_stop
-            self.early_stop = EarlyStopping(warmup=self.cfg['es_warmup'],
-                                            patience=self.cfg['es_patience'][self.cfg['task_num'] - 1],
-                                            verbose=self.cfg['es_verbose'], threshold=self.cfg['es_threshold'])
-            print(f"[setup] early_stop: warmup={self.cfg['es_warmup']}, patience={self.cfg['es_patience'][self.cfg['task_num'] - 1]}, verbose={self.cfg['es_verbose']}, threshold={self.cfg['es_threshold']}")
+            fig, ax = plt.subplots(figsize=(8, 7))
+            ax.scatter(coords_tensor[:, 0], coords_tensor[:, 1], s=2, c="#d9d9d9", alpha=0.25, linewidths=0)
+            if roi_coords.numel() > 0:
+                sc = ax.scatter(
+                    roi_coords[:, 0],
+                    roi_coords[:, 1],
+                    s=7,
+                    c=roi_patch_weights,
+                    cmap="Reds",
+                    alpha=0.85,
+                    linewidths=0,
+                )
+                plt.colorbar(sc, ax=ax, fraction=0.035, pad=0.02, label="ROI region weight")
+            if seed_coords.numel() > 0:
+                ax.scatter(seed_coords[:, 0], seed_coords[:, 1], s=12, c="#1f77b4", alpha=0.95, linewidths=0, label="selected seed region")
 
-            # run training
-            self._run_training()
+            current_epoch = int(self.cfg.get("current_epoch", 0))
+            roi_patch_ratios = self._to_cpu_tensor(roi_debug.get("roi_patch_ratios", []), dtype=torch.float32).view(-1)
+            selected_roi_ratio = 0.0
+            if selected_roi_index < roi_patch_ratios.numel():
+                selected_roi_ratio = float(roi_patch_ratios[selected_roi_index].item())
+            selected_roi_weight = 0.0
+            if selected_roi_index < roi_fusion_weights.numel():
+                selected_roi_weight = float(roi_fusion_weights[selected_roi_index].item())
+            safe_name = str(sample_name).replace("/", "_").replace("\\", "_")
+            title = (
+                f"{safe_name}\nepoch={current_epoch}, {split}_batch={i_batch}, "
+                f"roi={selected_roi_index}, weight={selected_roi_weight:.4f}, ratio={selected_roi_ratio:.4f}"
+            )
+            ax.set_title(title, fontsize=9)
+            ax.set_aspect("equal", adjustable="box")
+            ax.invert_yaxis()
+            ax.set_xlabel("x")
+            ax.set_ylabel("y")
+            if seed_coords.numel() > 0:
+                ax.legend(loc="best", fontsize=8)
+            fig.tight_layout()
 
-            # load best checkpoint
-            # load best checkpoint
-            if self.cfg['load_best_ckpt']:
-                print('[infor] loading best checkpoint...')
-                best_ckpt_path = osp.join(self.current_save_result_dir, 'model_ckpts', 'best.pth')
-                checkpoint = torch.load(best_ckpt_path, map_location=self.device)
+            save_path = osp.join(
+                self.roi_plot_dir,
+                f"epoch_{current_epoch:03d}_{split}_batch_{i_batch:05d}_{safe_name}.png",
+            )
+            fig.savefig(save_path, dpi=180, bbox_inches="tight")
+            plt.close(fig)
+            return save_path
+        except Exception as exc:
+            print(f"[ROI Plot] failed for sample={sample_name}: {exc}")
+            return ""
 
-                if self.cfg['opt_name'] == 'adam':
-                    # 定义所有需要被恢复的可训练组件名字
-                    target_keys = ['key', 'prompt', 'tunable_v', 'learnable_prototypes', 'context_encoder', 'cross_attention']
-                    
-                    for k, value in checkpoint.items():
-                        if any(target in k for target in target_keys):
-                            if k in self.model.state_dict():
-                                self.model.state_dict()[k].copy_(value)
-                else:
-                    raise NotImplementedError('Invalid optimizer')
+    def _record_seed_test_result(self, dataset_name, seed, results):
+        for metric, value in results.items():
+            self.seed_test_results.append(
+                {
+                    "run_timestamp": self.run_timestamp,
+                    "dataset": dataset_name,
+                    "seed": int(seed),
+                    "metric": metric,
+                    "value": float(value),
+                }
+            )
 
-            # evaluate at val/test dataset
-            eval_result_dir = osp.join(self.current_save_result_dir, 'eval_results')
-            mkdir_if_missing(eval_result_dir)
-            current_eval_dataloader = get_current_eval_dataloader(self.data_loader, self.current_dataset)
-            self._eval_all(current_eval_dataloader, eval_result_dir)
-            print('[eval at val/test dataset] Path where the evaluation result is saved:', eval_result_dir)
+    def _write_seed_test_summary(self):
+        if len(self.seed_test_results) == 0:
+            return
 
-            # calculate masked metrics at val/test dataset
-            masked_eval_result_dir = eval_result_dir
-            self._eval_masked_metrics(current_eval_dataloader, masked_eval_result_dir)
-            print('[cal masked metrics at val/test dataset] Path where the evaluation result is saved:', masked_eval_result_dir)
+        mkdir_if_missing(self.run_result_dir)
+        raw_path = osp.join(self.run_result_dir, "seed_test_metrics.tsv")
+        summary_path = osp.join(self.run_result_dir, "seed_test_summary.tsv")
 
-        average_test_acc = self.sum_test_acc / len(self.cfg['dataset_names'])
-        print('[result] Average test acc: {:.6f}'.format(average_test_acc))
-        wandb.log({'result/avg_test_acc': average_test_acc})
+        with open(raw_path, "w", encoding="utf-8") as f:
+            f.write("run_timestamp\tdataset\tseed\tmetric\tvalue\n")
+            for item in self.seed_test_results:
+                f.write(
+                    f"{item['run_timestamp']}\t{item['dataset']}\t{item['seed']}\t"
+                    f"{item['metric']}\t{item['value']:.8f}\n"
+                )
 
-        if self.cfg['data_split_seed'] == self.cfg['total_fold']:
-            metrics_dir = osp.join(osp.dirname(osp.dirname(self.current_save_result_dir)), 'metrics')
-            mkdir_if_missing(metrics_dir)
+        grouped = {}
+        for item in self.seed_test_results:
+            key = (item["dataset"], item["metric"])
+            grouped.setdefault(key, []).append(item["value"])
 
-            for fold_num in range(1, self.cfg['total_fold'] + 1):
-                with open(osp.join(metrics_dir, 'test_acc.txt'), 'a') as f:
-                    read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/test_acc.txt')
-                    with open(read_path, 'r') as file_read:
-                        f.write(file_read.read() + '\n')
+        with open(summary_path, "w", encoding="utf-8") as f:
+            f.write("run_timestamp\tdataset\tmetric\tn\tmean\tstd\n")
+            for (dataset_name, metric), values in sorted(grouped.items()):
+                arr = torch.tensor(values, dtype=torch.float32)
+                mean_value = float(arr.mean().item())
+                std_value = float(arr.std(unbiased=False).item()) if arr.numel() > 1 else 0.0
+                f.write(
+                    f"{self.run_timestamp}\t{dataset_name}\t{metric}\t{len(values)}\t"
+                    f"{mean_value:.8f}\t{std_value:.8f}\n"
+                )
 
-                with open(osp.join(metrics_dir, 'val_acc.txt'), 'a') as f:
-                    read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/val_acc.txt')
-                    with open(read_path, 'r') as file_read:
-                        f.write(file_read.read() + '\n')
+        print(f"[summary] seed test metrics saved to {raw_path}")
+        print(f"[summary] seed test summary saved to {summary_path}")
 
-                with open(osp.join(metrics_dir, 'test_mask_acc.txt'), 'a') as f:
-                    read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/test_mask_acc.txt')
-                    with open(read_path, 'r') as file_read:
-                        f.write(file_read.read() + '\n')
+    def _log_high_loss_samples(self, i_batch, sample_names, bag_preds, bag_label, clf_loss, total_loss):
+        if not self.cfg.get("enable_high_loss_logging", True):
+            return
 
-                with open(osp.join(metrics_dir, 'test_mask_auc.txt'), 'a') as f:
-                    read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/test_mask_auc.txt')
-                    with open(read_path, 'r') as file_read:
-                        f.write(file_read.read() + '\n')
+        threshold = float(self.cfg.get("high_loss_threshold", 2.0))
+        print_limit = int(self.cfg.get("high_loss_print_limit_per_epoch", 10))
+        current_epoch = int(self.cfg.get("current_epoch", 0))
 
-            result_metric_list = []
-            for fold_num in range(1, self.cfg['total_fold'] + 1):
-                read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/test_acc.txt')
-                with open(read_path, 'r') as file_read:
-                    result_metric_list.extend(ast.literal_eval(file_read.read()))
-            for fold_num in range(1, self.cfg['total_fold'] + 1):
-                read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/test_mask_acc.txt')
-                with open(read_path, 'r') as file_read:
-                    result_metric_list.append(ast.literal_eval(file_read.read()))
-            for fold_num in range(1, self.cfg['total_fold'] + 1):
-                read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/test_mask_auc.txt')
-                with open(read_path, 'r') as file_read:
-                    result_metric_list.append(ast.literal_eval(file_read.read()))
-            for fold_num in range(1, self.cfg['total_fold'] + 1):
-                read_path = osp.join(re.sub(r'_\d+$', '_' + str(fold_num), osp.dirname(self.current_save_result_dir)), 'metrics/val_acc.txt')
-                with open(read_path, 'r') as file_read:
-                    result_metric_list.append(ast.literal_eval(file_read.read()))
+        with torch.no_grad():
+            if bag_preds.ndim == 2 and bag_preds.shape[0] == bag_label.numel():
+                per_sample_loss = F.cross_entropy(bag_preds.float(), bag_label.long(), reduction="none")
+                probs = F.softmax(bag_preds.float(), dim=1)
+                pred_conf, pred_label = probs.max(dim=1)
+            else:
+                per_sample_loss = torch.full(
+                    (bag_label.numel(),),
+                    float(clf_loss.detach().item()),
+                    device=bag_label.device,
+                )
+                pred_label = torch.zeros_like(bag_label)
+                pred_conf = torch.zeros_like(bag_label, dtype=torch.float32)
 
-            wb = openpyxl.load_workbook(self.cfg['eval_template_path'])
-            ws = wb.active
-            ws.cell(row=2, column=2, value=osp.dirname(osp.dirname(self.current_save_result_dir)).split('/')[-1])
-            for i in range(4):
-                ws.cell(row=3, column=i+5, value=self.cfg['dataset_names'][i])
-            for row_index, row in enumerate(result_metric_list, start=4):
-                for col_index, value in enumerate(row, start=5):
-                    ws.cell(row=row_index, column=col_index, value=value)
-            wb.save(osp.join(metrics_dir, osp.dirname(osp.dirname(self.current_save_result_dir)).split('/')[-1] + ' result.xlsx'))
-            wb.close()
+            high_mask = per_sample_loss.detach() >= threshold
+            if not bool(high_mask.any().item()):
+                return
 
-    def _eval_masked_metrics(self, data_loaders, masked_eval_result_dir):
-        if self.current_dataset == self.cfg['dataset_names'][-1]:
-            test_mask_acc = []
-            test_mask_auc = []
+            losses = per_sample_loss.detach().cpu().view(-1)
+            labels = bag_label.detach().cpu().view(-1)
+            preds = pred_label.detach().cpu().view(-1)
+            confs = pred_conf.detach().cpu().view(-1)
+            high_indices = high_mask.detach().cpu().view(-1).nonzero(as_tuple=False).view(-1).tolist()
+            if sample_names is None:
+                sample_names = [f"sample_{idx}" for idx in range(len(losses))]
 
-        for k, data_loader in data_loaders.items():
-            cltor = self.eval_model(self.model, data_loader)
+        rows = []
+        for local_idx in high_indices:
+            sample_name = str(sample_names[local_idx]) if local_idx < len(sample_names) else f"sample_{local_idx}"
+            row = [
+                str(current_epoch),
+                str(self.current_seed),
+                str(i_batch),
+                sample_name,
+                str(int(labels[local_idx].item())),
+                str(int(preds[local_idx].item())),
+                f"{float(confs[local_idx].item()):.6f}",
+                f"{float(losses[local_idx].item()):.6f}",
+                f"{float(total_loss.detach().item()):.6f}",
+            ]
+            rows.append("\t".join(row))
 
-            for k_cltor, v_cltor in cltor.items():
-                label_shift = self.cfg['dataset_label_shift'][self.cfg['dataset_names'].index(k.split('/')[0])]
-                v_cltor['y_hat'] = v_cltor['y_hat'][:, label_shift:label_shift + self.cfg['dataset_subtype_num'][self.cfg['dataset_names'].index(k.split('/')[0])]] # mask irrelevant logits
-                if_binary = v_cltor['y_hat'].shape[1] == 2
-                eval_results = self._eval_and_print(v_cltor, name=k + '/masked/' + k_cltor, if_binary=if_binary)
+            if self.high_loss_print_count < print_limit:
+                print(
+                    f"[High Loss] epoch={current_epoch}, batch={i_batch}, sample={sample_name}, "
+                    f"label={row[4]}, pred={row[5]}, conf={row[6]}, cls_loss={row[7]}"
+                )
+                self.high_loss_print_count += 1
 
-                if self.current_dataset == self.cfg['dataset_names'][-1]:
-                    if k.split('/')[-1] == 'test':
-                        mask_acc = eval_results['acc@mid'] if if_binary else eval_results['acc']
-                        mask_acc = round(mask_acc, 6)
-                        test_mask_acc.append(mask_acc)
-
-                        mask_auc = eval_results['auc']
-                        mask_auc = round(mask_auc, 6)
-                        test_mask_auc.append(mask_auc)
-
-                sids = self._get_unique_sids(k, v_cltor['idx'])
-                path_save_pred = masked_eval_result_dir + '/masked-' + k.replace('/', '-') + '.csv'
-                self._save_prediction_clf(sids, v_cltor['y'], v_cltor['y_hat'], path_save_pred, binary=if_binary)
-
-        if self.current_dataset == self.cfg['dataset_names'][-1]:
-            metrics_dir = osp.join(osp.dirname(self.current_save_result_dir), 'metrics')
-            mkdir_if_missing(metrics_dir)
-
-            with open(osp.join(metrics_dir, 'test_mask_acc.txt'), 'w') as f:
-                f.write(str(test_mask_acc))
-
-            with open(osp.join(metrics_dir, 'test_mask_auc.txt'), 'w') as f:
-                f.write(str(test_mask_auc))
-
-    def _eval_all(self, data_loaders, eval_result_dir):
-        current_test_acc = []
-
-        if self.current_dataset == self.cfg['dataset_names'][-1]:
-            val_acc = []
-
-        for k, data_loader in data_loaders.items():
-            cltor = self.eval_model(self.model, data_loader)
-
-            for k_cltor, v_cltor in cltor.items():
-                v_cltor['y'] += self.cfg['dataset_label_shift'][self.cfg['dataset_names'].index(k.split('/')[0])] # label shift
-                if_binary = len(self.current_ensemble_classes['count']) == 2
-                eval_results = self._eval_and_print(v_cltor, name=k+'/'+k_cltor, if_binary=if_binary)
-
-                if self.current_dataset == self.cfg['dataset_names'][-1] and k.split('/')[-1] == 'test':
-                    self.sum_test_acc += eval_results['acc@mid'] if if_binary else eval_results['acc']
-
-                if k.split('/')[-1] == 'test':
-                    acc = eval_results['acc@mid'] if if_binary else eval_results['acc']
-                    acc = round(acc, 6)
-                    current_test_acc.append(acc)
-
-                if self.current_dataset == self.cfg['dataset_names'][-1]:
-                    if k.split('/')[-1] == 'val':
-                        acc = eval_results['acc@mid'] if if_binary else eval_results['acc']
-                        acc = round(acc, 6)
-                        val_acc.append(acc)
-
-                sids = self._get_unique_sids(k, v_cltor['idx'])
-                path_save_pred = eval_result_dir + '/' + k.replace('/', '-') + '.csv'
-                self._save_prediction_clf(sids, v_cltor['y'], v_cltor['y_hat'], path_save_pred, binary=if_binary)
-
-        self.test_acc.append(current_test_acc)
-
-        if self.current_dataset == self.cfg['dataset_names'][-1]:
-            metrics_dir = osp.join(osp.dirname(self.current_save_result_dir), 'metrics')
-            mkdir_if_missing(metrics_dir)
-
-            with open(osp.join(metrics_dir, 'test_acc.txt'), 'w') as f:
-                f.write(str(self.test_acc))
-
-            with open(osp.join(metrics_dir, 'val_acc.txt'), 'w') as f:
-                f.write(str(val_acc))
-
-    def _get_unique_sids(self, k, idxs, concat=None):
-        dataset_name = k.split('/')[0]
-        dataset_split = k.split('/')[-1]
-        sids = self.sids[dataset_name][dataset_split]
-        idxs = idxs.tolist()
-        if concat is None:
-            return [sids[i] for i in idxs]
-        else:
-            return [sids[v] + "-" + str(concat[i].item()) for i, v in enumerate(idxs)]
-
-    def _save_prediction_clf(self, sids, y_true, y_pred, save_path, binary=True, forgetting=False):
-        if isinstance(y_true, Tensor):
-            y_true = y_true.numpy()
-        if isinstance(y_pred, Tensor):
-            # pred is logit
-            y_pred = softmax(y_pred, dim=1)  # apply softmax to logit outputs (N, num_cls)
-            y_pred = y_pred.numpy()
-
-        assert len(sids) == len(y_true)
-        assert len(sids) == len(y_pred)
-
-        save_data = {'sids': sids, 'y': y_true}
-        cols = ['sids', 'y']
-        if binary:
-            save_data['y_hat'] = y_pred[:, 1]
-            cols.append('y_hat')
-        else:
-            for i in range(y_pred.shape[-1]):
-                _col = 'y_hat_' + str(i)
-                save_data[_col] = y_pred[:, i]
-                cols.append(_col)
-
-        df = pd.DataFrame(save_data, columns=cols)
-        df.to_csv(save_path, index=False)
-
-        wandb_display_name = osp.splitext(osp.basename(save_path))[0].replace('-', '/')+"/dataframe"
-        wandb.log({'forgetting_process/'+wandb_display_name if forgetting else wandb_display_name: wandb.Table(dataframe=df)})
+        with open(self.high_loss_log_path, "a", encoding="utf-8") as f:
+            f.write("\n".join(rows) + "\n")
 
     def _run_training(self):
-        # iterative training
-        last_epoch = -1
+        epochs = int(self._cfg_list_value("epochs", 12))
+        best_metric = None
+        current_epoch = 0
+        print(f"[train] max epochs: {epochs}")
 
-        for epoch in range(self.cfg['epochs'][self.cfg['task_num'] - 1]):
-            last_epoch = epoch + 1
-            print('[train] fold: {}, task: {}, epoch: {}'.format(self.cfg['data_split_seed'], self.cfg['task_num'], last_epoch))
-            print('[train] lr={:.8f}'.format(self.optimizer.param_groups[0]['lr']))
-            wandb.log({'train/lr/val': self.optimizer.param_groups[0]['lr']})
-            self.cfg['current_epoch'] = epoch
-            # val datasets of previous tasks are also evaluated during training
-            # supervise the catastrophic forgetting process
-            if self.cfg['check_forgetting_process']:
-                for k, v in self.data_loader.items():
-                    if k == self.current_dataset:
-                        break
-                    eval_cltor = self.eval_model(self.model, v['val'])
-                    for k_cltor, v_cltor in eval_cltor.items():
-                        v_cltor['y'] += self.cfg['dataset_label_shift'][self.cfg['dataset_names'].index(k)]  # label shift
-                        if_binary = len(self.current_ensemble_classes['count']) == 2
-                        self._eval_and_print(v_cltor, name='forgetting_process/' + k + '/val/' + k_cltor, at_epoch=last_epoch, if_binary=if_binary)
-
-                        sids = self._get_unique_sids(k + '/val', v_cltor['idx'])
-                        forgetting_save_dir = osp.join(self.current_save_result_dir, 'forgetting_process')
-                        mkdir_if_missing(forgetting_save_dir)
-                        forgetting_save_path = osp.join(forgetting_save_dir, k + '-val.csv')
-                        self._save_prediction_clf(sids, v_cltor['y'], v_cltor['y_hat'], forgetting_save_path, binary=if_binary, forgetting=True)
+        for epoch in range(epochs):
+            current_epoch = epoch + 1
+            self.cfg["current_epoch"] = current_epoch
+            self.high_loss_print_count = 0
+            print(f"[train] dataset={self.current_dataset}, epoch={current_epoch}, lr={self.optimizer.param_groups[0]['lr']:.8f}")
 
             train_cltor = self._train_each_epoch()
+            train_results = self._eval_and_print(train_cltor, name="train", at_epoch=current_epoch)
 
-            for k_cltor, v_cltor in train_cltor.items():
-                self.train_key_frequency[self.current_dataset].append(v_cltor['all_key_frequencies'])
-                if_binary = len(self.current_ensemble_classes['count']) == 2
-                self._eval_and_print(v_cltor, name='train/'+k_cltor, at_epoch=last_epoch, if_binary=if_binary)
+            val_cltor = self.eval_model(
+                self.model,
+                self.data_loader[self.current_dataset]["val"],
+                split="val",
+                plot_roi_debug=True,
+            )
+            val_results = self._eval_and_print(val_cltor, name="val", at_epoch=current_epoch)
+            self._log_batch_curve_figure(current_epoch)
 
-            eval_results = None
-            eval_cltor = self.eval_model(self.model, self.data_loader[self.current_dataset]['val'])
-            for k_cltor, v_cltor in eval_cltor.items():
-                self.val_key_frequency[self.current_dataset].append(v_cltor['all_key_frequencies'])
+            monitor_metric = val_results["loss"] if self.cfg.get("only_val_loss", False) else val_results["loss"] - val_results.get("acc", 0.0)
+            self.lr_scheduler.step(monitor_metric)
+            should_stop = self.early_stop.step(current_epoch, monitor_metric)
 
-                v_cltor['y'] += self.cfg['dataset_label_shift'][self.cfg['task_num'] - 1] # label shift
-                if_binary = len(self.current_ensemble_classes['count']) == 2
-                eval_results = self._eval_and_print(v_cltor, name='val/'+k_cltor, at_epoch=last_epoch, if_binary=if_binary)
-                val_loss = eval_results['loss']
-                val_acc = eval_results['acc@mid'] if if_binary else eval_results['acc']
-                if self.cfg['only_val_loss']:
-                    monitor_metric = val_loss
-                else:
-                    monitor_metric =  0.7 * (1 - val_acc) + 0.3 * val_loss
+            if best_metric is None or monitor_metric < best_metric:
+                best_metric = monitor_metric
+                self._save_model(current_epoch, ckpt_type="best")
+                print(f"[save] best checkpoint saved at epoch {current_epoch}")
 
-            if last_epoch > self.cfg['lrs_warmup']:
-                self.lr_scheduler.step(monitor_metric)
-            self.early_stop(last_epoch, monitor_metric)
-
-            if self.early_stop.save_ckpt():
-                self._save_model(last_epoch, ckpt_type='best')
-                print("[save best model] best model saved at epoch {}".format(last_epoch))
-
-                if self.cfg['check_feature']:
-                    save_dir = osp.join(self.current_save_result_dir, 'check_feature')
-                    mkdir_if_missing(save_dir)
-                    for k_cltor, v_cltor in train_cltor.items():
-                        check_feature_distribution(v_cltor['all_feature_dict']['image'], v_cltor['y'], save_dir, type='image', epoch=last_epoch)
-                        check_feature_distribution(v_cltor['all_feature_dict']['text'], v_cltor['y'], save_dir, type='text', epoch=last_epoch)
-            if self.early_stop.stop():
+            if should_stop:
+                print(f"[early stop] stopped at epoch {current_epoch}")
                 break
 
-        self._save_model(last_epoch, ckpt_type='last')
-        print("[save last model] last model saved at epoch {}".format(last_epoch))
+        self._save_model(current_epoch, ckpt_type="last")
 
-        if self.cfg['check_key_matching']:
-            print('[all key matching frequency on train dataset]', self.train_key_frequency[self.current_dataset])
-            print('[all key matching frequency on validation dataset]', self.val_key_frequency[self.current_dataset])
-            key_matching_save_dir = osp.join(self.current_save_result_dir, 'key_matching')
-            mkdir_if_missing(key_matching_save_dir)
-            plot_key_matching_heatmap(self.train_key_frequency[self.current_dataset], key_matching_save_dir, dataset='train')
-            plot_key_matching_heatmap(self.val_key_frequency[self.current_dataset], key_matching_save_dir, dataset='val')
+    def _move_batch_to_device(self, data_x, data_y):
+        return data_x.to(self.device, non_blocking=True), data_y.to(self.device, non_blocking=True)
 
-    def _save_model(self, epoch, ckpt_type='best'):
-        net_ckpt_dict = self._get_state_dict(epoch)
-        save_dir = osp.join(self.current_save_result_dir, 'model_ckpts')
-        mkdir_if_missing(save_dir)
-        torch.save(net_ckpt_dict, save_dir+f'/{ckpt_type}.pth')
+    def _train_each_epoch(self):
+        self.model.train()
+        if hasattr(self.model, "text_encoder"):
+            self.model.text_encoder.eval()
 
-    def _get_state_dict(self, epoch=None):
-        if self.cfg['opt_name'] == 'adam':
-            return_dict = {'epoch': epoch}
-            
-            # 定义所有需要被保存的可训练组件名字
-            target_keys = ['key', 'prompt', 'tunable_v', 'learnable_prototypes', 'context_encoder', 'cross_attention']
-            
-            saved_params = {}
-            for k, v in self.model.state_dict().items():
-                if any(target in k for target in target_keys):
-                    saved_params[k] = v
-                    
-            return_dict.update(saved_params)
-        else:
-            raise NotImplementedError('Invalid optimizer')
+        all_pred, all_gt = [], []
+        all_feature_dict = {"image": [], "text": []}
+        idx_collector, x_collector, y_collector, coords_collector, cluster_collector = [], [], [], [], []
 
-        return return_dict
+        train_loader = self.data_loader[self.current_dataset]["train"]
+        bp_every_batch = int(self.cfg.get("bp_every_batch", 1))
+        profile_timing = bool(self.cfg.get("enable_timing_profile", False))
 
-    @torch.no_grad()
-    def eval_model(self, model, loader, ckpt_path=None):
-        if ckpt_path is not None:
-            pass
-        model.eval()
+        def sync_for_timing():
+            if profile_timing and torch.cuda.is_available():
+                torch.cuda.synchronize()
 
-        idx_collector, x_collector, y_collector,coords_collector,cluster_collector= [], [], [], [],[]
-        all_idx, all_pred, all_gt, all_key_frequencies = [], [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int)
-        i_batch = 0
-        eval_every_batch = self.cfg['eval_every_batch']
-
-        for data_idx, data_x, data_y,coords,cluster in loader: # [B, 1], [B, N, C], [B, 1]: B = 1
-            i_batch += 1
-
-            data_x = data_x.to(self.device)
-
+        start_time = time.perf_counter()
+        for i_batch, (data_idx, data_x, data_y, coords, cluster) in enumerate(train_loader, start=1):
+            data_x, data_y = self._move_batch_to_device(data_x, data_y)
+            idx_collector.append(data_idx)
             x_collector.append(data_x)
             y_collector.append(data_y)
-            idx_collector.append(data_idx)
             coords_collector.append(coords)
             cluster_collector.append(cluster)
 
-            # in a mini_batch
-            if i_batch % eval_every_batch == 0:
-                # evaluate network
-                cur_pred, key_indices = model(x_collector, is_eval=True,coords=coords_collector,custer=cluster_collector) # [MB, num_cls]
-                all_pred.append(cur_pred.detach().cpu())
-                all_gt.append(torch.cat(y_collector, dim=0))
-                all_idx.append(torch.cat(idx_collector, dim=0))
+            if i_batch % bp_every_batch != 0:
+                continue
 
-                key_indices = key_indices.detach().cpu()
-                key_frequencies = torch.zeros(self.cfg['pool_size'], dtype=torch.int)
-                for index in key_indices.flatten():
-                    key_frequencies[index] += 1
-                all_key_frequencies += key_frequencies
+            sync_for_timing()
+            update_start = time.perf_counter()
+            cur_pred, feature_dict = self._update_network(
+                i_batch,
+                x_collector,
+                y_collector,
+                idx_collector,
+                coords_collector,
+                cluster_collector,
+            )
+            sync_for_timing()
 
-                # reset mini-batch
-                idx_collector, x_collector, y_collector,coords_collector,cluster_collector = [], [], [], [],[]
-                torch.cuda.set_device(self.cfg['cuda_id'])
-                torch.cuda.empty_cache()
+            if profile_timing:
+                print(f"[Train Profile] update={time.perf_counter() - update_start:.4f}s")
 
-        all_pred = torch.cat(all_pred, dim=0)  # [num_slide, num_cls]
-        all_gt = torch.cat(all_gt, dim=0).squeeze(1)  # [num_slide, ]
-        all_idx = torch.cat(all_idx, dim=0).squeeze(1)  # [num_slide, ]
+            all_pred.append(cur_pred.detach())
+            all_gt.append(torch.cat(y_collector, dim=0).detach())
+            all_feature_dict["image"].append(feature_dict["image"].detach())
+            all_feature_dict["text"].append(feature_dict["text"].detach())
 
-        eval_cltor = dict()
-        eval_cltor['pred'] = {'y': all_gt, 'y_hat': all_pred, 'idx': all_idx, 'all_key_frequencies': all_key_frequencies}
+            idx_collector, x_collector, y_collector, coords_collector, cluster_collector = [], [], [], [], []
 
-        return eval_cltor
+        all_pred = torch.cat(all_pred, dim=0).cpu()
+        all_gt = torch.cat(all_gt, dim=0).squeeze(1).cpu()
+        all_feature_dict["image"] = torch.cat(all_feature_dict["image"], dim=0).cpu()
+        all_feature_dict["text"] = torch.cat(all_feature_dict["text"], dim=0).cpu()
 
-    def _eval_and_print(self, cltor, name='', at_epoch=None, if_binary=True):
-        if if_binary:
-            eval_results = self.b_evaluator.compute(cltor, self.cfg['b_metrics_list'], self.cfg['loss_function'])
-        else:
-            eval_results = self.m_evaluator.compute(cltor, self.cfg['m_metrics_list'], self.cfg['loss_function'])
-        wandb_eval_results = rename_keys(eval_results, name, sep='/')
+        if profile_timing:
+            print(f"[Epoch Profile] total={time.perf_counter() - start_time:.4f}s")
 
-        print("[{}] At epoch {}:".format(name, at_epoch), end=' ')
-        print(' '.join(['{}={:.6f},'.format(k, v) for k, v in eval_results.items()]))
-        wandb.log(wandb_eval_results)
+        return {"pred": {"y": all_gt, "y_hat": all_pred, "all_feature_dict": all_feature_dict}}
 
-        return eval_results
+    def _update_network(self, i_batch, xs, ys, idx_collector, coords, clusters):
+        sample_names = self._get_batch_sample_names(idx_collector, dataset_split="train")
+        self.model.current_sample_names = sample_names
 
-    
-  
-
-    def _train_each_epoch(self):
-            self.model.eval() # 注意：这里是 train 阶段，但用了 eval()，这通常用于提特征或只训练特定层
-
-            idx_collector, x_collector, y_collector, coords_collector, culster_collector = [], [], [], [], []
-            all_pred, all_gt, all_key_frequencies, all_feature_dict = [], [], torch.zeros(self.cfg['pool_size'], dtype=torch.int), {'image': [], 'text': []}
-            i_batch = 0
-            train_loader = self.data_loader[self.current_dataset]['train']
-            bp_every_batch = self.cfg['bp_every_batch']
-
-            # === Epoch 总耗时统计累加器 ===
-            time_data_load_total = 0.0
-            time_to_gpu_total = 0.0
-            time_update_net_total = 0.0
-            time_metrics_cpu_total = 0.0
-            time_empty_cache_total = 0.0
-            
-            # === 当前 Mini-Batch 耗时统计累加器 ===
-            mb_time_data_load = 0.0
-            mb_time_to_gpu = 0.0
-
-            torch.cuda.synchronize()
-            epoch_start_time = time.perf_counter()
-            data_load_start = time.perf_counter()
-
-            for data_idx, data_x, data_y, coords, cluster in train_loader: # [B, 1], [B, N, C], [B, 1]: B = 1
-                data_load_end = time.perf_counter()
-                curr_load_time = data_load_end - data_load_start
-                mb_time_data_load += curr_load_time
-                time_data_load_total += curr_load_time
-                
-                i_batch += 1
-
-                data_y += self.cfg['dataset_label_shift'][self.cfg['task_num'] - 1] # label shift
-                
-                # --- 1. 记录数据搬运至 GPU 的耗时 ---
-                to_gpu_start = time.perf_counter()
-                data_x = data_x.to(self.device, non_blocking=True) # 建议加上 non_blocking=True 加速
-                data_y = data_y.to(self.device, non_blocking=True)
-                torch.cuda.synchronize()
-                curr_to_gpu_time = time.perf_counter() - to_gpu_start
-                mb_time_to_gpu += curr_to_gpu_time
-                time_to_gpu_total += curr_to_gpu_time
-
-                x_collector.append(data_x)
-                y_collector.append(data_y)
-                idx_collector.append(data_idx)
-                coords_collector.append(coords)
-                culster_collector.append(cluster)
-
-                # in a mini-batch
-                if i_batch % bp_every_batch == 0:
-                    # --- 2. 记录网络更新耗时 (Forward + Backward) ---
-                    torch.cuda.synchronize()
-                    update_start = time.perf_counter()
-                    cur_pred, key_indices, feature_dict = self._update_network(i_batch, x_collector, y_collector, idx_collector, coords_collector, culster_collector) # [MB, num_cls]
-                    torch.cuda.synchronize()
-                    mb_time_update = time.perf_counter() - update_start
-                    time_update_net_total += mb_time_update
-
-                    # --- 3. 记录数据移回 CPU 和指标计算的耗时 ---
-                    metrics_start = time.perf_counter()
-                    all_pred.append(cur_pred.detach().cpu())
-                    all_gt.append(torch.cat(y_collector, dim=0).detach().cpu())
-
-                    key_indices = key_indices.detach().cpu()
-                    key_frequencies = torch.zeros(self.cfg['pool_size'], dtype=torch.int)
-                    for index in key_indices.flatten():
-                        key_frequencies[index] += 1
-                    all_key_frequencies += key_frequencies
-                    if self.cfg['print_mb_key_matching']:
-                        print('[key matching frequencies]', key_frequencies.tolist())
-
-                    all_feature_dict['image'].append(feature_dict['image'].detach().cpu())
-                    all_feature_dict['text'].append(feature_dict['text'].detach().cpu())
-                    mb_time_metrics = time.perf_counter() - metrics_start
-                    time_metrics_cpu_total += mb_time_metrics
-
-                    # reset mini-batch
-                    idx_collector, x_collector, y_collector, coords_collector, culster_collector = [], [], [], [], []
-                    torch.cuda.set_device(self.cfg['cuda_id'])
-                    
-                    # --- 4. 记录清空 CUDA 缓存的耗时 ---
-                    torch.cuda.synchronize()
-                    empty_cache_start = time.perf_counter()
-                    torch.cuda.empty_cache()
-                    torch.cuda.synchronize()
-                    mb_time_empty = time.perf_counter() - empty_cache_start
-                    time_empty_cache_total += mb_time_empty
-
-                    # === 打印当前 Mini-Batch 的诊断日志 ===
-                    mb_total_time = mb_time_data_load + mb_time_to_gpu + mb_time_update + mb_time_metrics + mb_time_empty
-                    
-
-                    # 清零当前 Mini-Batch 的累加器
-                    mb_time_data_load = 0.0
-                    mb_time_to_gpu = 0.0
-
-                # 重置 DataLoader 开始计时器 (必须放在 for 循环最后，这样才能准确测出下一次读取数据的耗时)
-                data_load_start = time.perf_counter()
-
-            # [Epoch 结束，整合张量]
-            all_pred = torch.cat(all_pred, dim=0)  # [num_slide, num_cls]
-            all_gt = torch.cat(all_gt, dim=0).squeeze(1)  # [num_slide, ]
-            all_feature_dict['image'] = torch.cat(all_feature_dict['image'], dim=0) # [num_slide, C]
-            all_feature_dict['text'] = torch.cat(all_feature_dict['text'], dim=0) # [num_slide, num_cls, C]
-
-            train_cltor = dict()
-            train_cltor['pred'] = {'y': all_gt, 'y_hat': all_pred, 'all_key_frequencies': all_key_frequencies, 'all_feature_dict': all_feature_dict}
-
-            # === 打印 Epoch 级总诊断日志 ===
-            torch.cuda.synchronize()
-            total_time = time.perf_counter() - epoch_start_time
-            print(f"\n[{'Epoch Time Diagnostics (TOTAL)':^36}]")
-            print(f"Total Epoch Time:      {total_time:.4f} s")
-            print(f"1. DataLoader Wait:    {time_data_load_total:.4f} s ({time_data_load_total/total_time*100:.1f}%)")
-            print(f"2. Data to GPU:        {time_to_gpu_total:.4f} s ({time_to_gpu_total/total_time*100:.1f}%)")
-            print(f"3. Network Update:     {time_update_net_total:.4f} s ({time_update_net_total/total_time*100:.1f}%)")
-            print(f"4. CPU Metrics & Copy: {time_metrics_cpu_total:.4f} s ({time_metrics_cpu_total/total_time*100:.1f}%)")
-            print(f"5. CUDA Empty Cache:   {time_empty_cache_total:.4f} s ({time_empty_cache_total/total_time*100:.1f}%)")
-            print("=" * 38)
-
-            return train_cltor
-   
-    def get_orthogonal_loss(self,):
-        # 1. 收集并拼接所有的 prompt
-        # self.prompt 是一个 ParameterList，里面每个 tensor 形状为 (1, prompt_length, embedding_dim)
-        # 拼接后形状为 (pool_size, prompt_length, embedding_dim)
-        stacked_prompts = torch.cat([p for p in self.prompt], dim=0)
-        
-        # 2. 展平每个 prompt 得到形状 (pool_size, prompt_length * embedding_dim)
-        pool_size = stacked_prompts.shape[0]
-        flattened_prompts = stacked_prompts.view(pool_size, -1)
-        
-        # 3. 对每个 prompt 向量进行 L2 归一化 (计算余弦相似度需要)
-        normalized_prompts = F.normalize(flattened_prompts, p=2, dim=1)
-        
-        # 4. 计算格拉姆矩阵 (Gram Matrix)，即两两之间的余弦相似度，形状为 (pool_size, pool_size)
-        sim_matrix = torch.matmul(normalized_prompts, normalized_prompts.T)
-        
-        # 5. 构建目标单位矩阵 (对角线为1，非对角线为0)
-        identity = torch.eye(pool_size, device=sim_matrix.device, dtype=sim_matrix.dtype)
-        
-        # 6. 计算正交惩罚 (去掉对角线自身的相似度，只惩罚不同 prompt 之间的相似度)
-        # 使用 Frobenius 范数
-        ortho_loss = torch.norm(sim_matrix - identity, p='fro')
-        
-        return ortho_loss
-    def _update_network(self, i_batch, xs, ys, idx_num, coords, custer):
-        """
-        Update network using one mini-batch data
-        """
-        
-        # 1. Forward pass
-        bag_preds, loss_dict, key_indices, feature_dict = self.model(xs, coords=coords, custer=custer) # [MB, num_cls]
-  
-        # 2. Get true labels
-        bag_label = torch.cat(ys, dim=0).squeeze(-1)  # [MB, ]
-
-        # ==========================================
-        # 🟢 [新增] 结算记忆库：比对预测结果，决定哪些特征可以入库
-        # ==========================================
-        # 获取模型的预测类别 (假设是分类任务，取概率最大的索引)
-        pred_labels = torch.argmax(bag_preds, dim=1)
-        
-        # 生成一个布尔掩码，指示哪些样本预测正确了 [True, False, True...]
-        is_correct_mask = (pred_labels == bag_label).cpu().tolist()
-        print(f"\n[DEBUG Manager] 准备结算 Batch {i_batch}:")
-        print(f"  -> 真实标签 (True): {bag_label.cpu().tolist()}")
-        print(f"  -> 预测标签 (Pred): {pred_labels.cpu().tolist()}")
-        print(f"  -> 入库通行证 (Mask): {is_correct_mask}")
-        
-        # 通知模型执行结算逻辑 (将暂存区中，对应 is_correct 为 True 的特征正式写入记忆库)
-        if hasattr(self.model, 'commit_to_memory_bank'):
-            self.model.commit_to_memory_bank(is_correct_mask)
-        # ==========================================
-
-        # zero gradients buffer
-        self.optimizer.zero_grad()
-
-        # classification loss
+        bag_preds, loss_dict, feature_dict = self.model(xs, coords=coords, custer=clusters, is_eval=False)
+        bag_label = torch.cat(ys, dim=0).squeeze(-1)
         clf_loss = self.loss_function(bag_preds, bag_label)
-        
-        # total loss
-        total_loss = clf_loss  + self.cfg['beta'] * loss_dict['class_sim_loss'] 
-        
-        print("[training one epoch] {}-th batch: total loss = {:.6f}, classification loss = {:.6f}, class similarity loss = {:.6f}".format(
-                i_batch, total_loss.item(), clf_loss.item()
-                ,loss_dict['class_sim_loss'].item()))
-        
-        wandb_dict = {'train/total loss': total_loss.item(), 'train/classification loss': clf_loss.item(),
-                      'train/class similarity loss': loss_dict['class_sim_loss'].item()} # Added missing metric to wandb
-        wandb.log(wandb_dict)
 
-        # backward gradients and update networks
+        total_loss = (
+            clf_loss
+            + float(self.cfg.get("lambda_proto_sep", 0.05)) * loss_dict["prototype_separation_loss"]
+            + float(self.cfg.get("lambda_class_sep", self.cfg.get("lambda_class_sim", 0.05))) * loss_dict["class_separation_loss"]
+            + float(self.cfg.get("lambda_roi_size", 0.05)) * loss_dict["roi_size_loss"]
+            + float(self.cfg.get("lambda_roi_overlap", 0.05)) * loss_dict["roi_overlap_loss"]
+        )
+        self._log_high_loss_samples(i_batch, sample_names, bag_preds, bag_label, clf_loss, total_loss)
+        self._record_and_plot_roi_debug(i_batch, sample_names, coords, clusters, feature_dict)
+
+        self.optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
-        if self.cfg['max_norm'] != 'None':
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg['max_norm'])
-            
-        if self.cfg['opt_name'] == 'adam':
-            for param in self.model.parameters():
-                if param.grad is not None:
-                    if torch.all(param.grad == 0):
-                        param.grad = None # Only the matched key and prompt are updated.
-        else:
-            raise NotImplementedError('Invalid optimizer')
-            
+        max_norm = self.cfg.get("max_norm", 1)
+        if str(max_norm) != "None":
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), float(max_norm))
         self.optimizer.step()
 
-        return bag_preds, key_indices, feature_dict
+        self.global_batch_step += 1
+        self._log_batch_metrics(i_batch, clf_loss, total_loss, loss_dict)
+        self._cache_batch_curve_point(i_batch, clf_loss, total_loss)
+
+        wandb_log_every_n = int(self.cfg.get("wandb_log_every_n", 50))
+        if wandb_log_every_n > 0 and i_batch % wandb_log_every_n == 0:
+            current_epoch = int(self.cfg.get("current_epoch", 0))
+            wandb.log(
+                {
+                    "train_batch/total_loss": total_loss.item(),
+                    "train_batch/classification_loss": clf_loss.item(),
+                    "train_batch/prototype_separation_loss": loss_dict["prototype_separation_loss"].item(),
+                    "train_batch/class_separation_loss": loss_dict["class_separation_loss"].item(),
+                    "train_batch/roi_size_loss": loss_dict["roi_size_loss"].item(),
+                    "train_batch/roi_overlap_loss": loss_dict["roi_overlap_loss"].item(),
+                    "train_batch/epoch": current_epoch,
+                    "train_batch/batch_in_epoch": i_batch,
+                    "train_batch/batch_global": self.global_batch_step,
+                }
+            )
+
+        return bag_preds, feature_dict
+
+    @torch.no_grad()
+    def eval_model(self, model, loader, ckpt_path=None, split="val", plot_roi_debug=False):
+        if ckpt_path is not None:
+            model.load_state_dict(torch.load(ckpt_path, map_location=self.device)["model"])
+        model.eval()
+
+        all_idx, all_pred, all_gt = [], [], []
+        idx_collector, x_collector, y_collector, coords_collector, cluster_collector = [], [], [], [], []
+        eval_every_batch = int(self.cfg.get("eval_every_batch", 1))
+        roi_plot_sample_names, roi_plot_batch_indices = set(), set()
+        if plot_roi_debug and split == "val" and self.cfg.get("enable_roi_seed_plot", True):
+            roi_plot_sample_names, roi_plot_batch_indices = self._select_val_roi_plot_targets(loader)
+
+        for i_batch, (data_idx, data_x, data_y, coords, cluster) in enumerate(loader, start=1):
+            data_x, data_y = self._move_batch_to_device(data_x, data_y)
+            idx_collector.append(data_idx)
+            x_collector.append(data_x)
+            y_collector.append(data_y)
+            coords_collector.append(coords)
+            cluster_collector.append(cluster)
+
+            if i_batch % eval_every_batch != 0:
+                continue
+
+            sample_names = self._get_batch_sample_names(idx_collector, dataset_split=split)
+            model.current_sample_names = sample_names
+            cur_pred = model(x_collector, coords=coords_collector, custer=cluster_collector, is_eval=True)
+            if plot_roi_debug and split == "val":
+                self._record_and_plot_roi_debug(
+                    i_batch,
+                    sample_names,
+                    coords_collector,
+                    cluster_collector,
+                    {"roi_debug": getattr(model, "roi_debug_info", [])},
+                    split=split,
+                    plot_sample_names=roi_plot_sample_names,
+                    plot_batch_indices=roi_plot_batch_indices,
+                )
+            all_pred.append(cur_pred.detach().cpu())
+            all_gt.append(torch.cat(y_collector, dim=0).detach().cpu())
+            all_idx.append(torch.cat(idx_collector, dim=0).detach().cpu())
+            idx_collector, x_collector, y_collector, coords_collector, cluster_collector = [], [], [], [], []
+
+        all_pred = torch.cat(all_pred, dim=0)
+        all_gt = torch.cat(all_gt, dim=0).squeeze(1)
+        all_idx = torch.cat(all_idx, dim=0).squeeze(1)
+        return {"pred": {"y": all_gt, "y_hat": all_pred, "idx": all_idx}}
+
+    def _eval_and_print(self, cltor, name="", at_epoch=None):
+        eval_cltor = cltor.get("pred", cltor) if isinstance(cltor, dict) else cltor
+        if_binary = len(self.current_ensemble_classes["count"]) == 2
+        if if_binary:
+            results = self.b_evaluator.compute(eval_cltor, self.cfg["b_metrics_list"], self.cfg["loss_function"])
+        else:
+            results = self.m_evaluator.compute(eval_cltor, self.cfg["m_metrics_list"], self.cfg["loss_function"])
+
+        print(f"[{name}] epoch={at_epoch}: " + " ".join([f"{k}={v:.6f}" for k, v in results.items()]))
+        self._log_epoch_metrics(name, at_epoch, results)
+
+        if isinstance(at_epoch, int):
+            payload = rename_keys(results, f"{name}_epoch", sep="/")
+            payload["epoch"] = at_epoch
+        else:
+            payload = rename_keys(results, f"{name}_final", sep="/")
+        wandb.log(payload)
+        return results
+
+    def _eval_all(self, loaders):
+        for split, loader in loaders.items():
+            cltor = self.eval_model(self.model, loader, split=split)
+            self._eval_and_print(cltor, name=split, at_epoch="final")
+
+    def _save_model(self, epoch, ckpt_type="best"):
+        save_path = osp.join(self.current_save_result_dir, "model_ckpts", f"{ckpt_type}.pth")
+        torch.save(
+            {
+                "epoch": epoch,
+                "model": self.model.state_dict(),
+                "optimizer": self.optimizer.state_dict(),
+                "cfg": self.cfg,
+            },
+            save_path,
+        )

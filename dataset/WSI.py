@@ -195,39 +195,48 @@ class WSIClf(Dataset):
         return len(self.sids)
 
     def __getitem__(self, index):
-        
         start_t = time.perf_counter()
 
         sid = self.sids[index]
-        pid = self.sid2pid[sid]
         label = self.sid2label[sid]
-        
-        index_t = torch.Tensor([index]).to(torch.int)
-        label_t = torch.Tensor([label]).to(torch.long)
 
-        # --------------------------------------------------
-        # 1. 测量读取 feats 的时间
+        index_t = torch.tensor([index], dtype=torch.int)
+        label_t = torch.tensor([label], dtype=torch.long)
+
+        # 1. Read features
         t1 = time.perf_counter()
         full_path = osp.join(self.read_path, sid + '.' + self.read_format)
-        # 注意：确保已将 from .data_utils import read_patch_data 移到文件头部
-        feats = read_patch_data_1(full_path, dtype='torch').to(torch.float)
-        
-        # --------------------------------------------------
-        # 2. 测量读取 h5 coords 的时间
+        feats = read_patch_data_1(full_path, dtype='torch').float()
         t2 = time.perf_counter()
-        h5_path = osp.join(self.coord_path, sid + '.h5')
-        with h5py.File(h5_path, 'r') as f:
-            coords = torch.from_numpy(f['coords'][:]).float()
-            
-        # --------------------------------------------------
-        # 3. 测量读取 cluster 的时间
-        t3 = time.perf_counter()
-        cluster_path = osp.join(self.path_cluster, sid + '_cluster.pt')
+
+        # 2. Read cluster first
+        cluster_path = osp.join(self.path_cluster, sid + '_cluster_graph_v2.pt')
         cluster = torch.load(cluster_path, map_location=torch.device('cpu'))
+        t3 = time.perf_counter()
+
+        # 3. New cluster format already contains region coords.
+        # Do not read h5 coords in this case.
+        has_precomputed_regions = (
+            isinstance(cluster, dict)
+            and 'regions' in cluster
+            and len(cluster['regions']) > 0
+        )
+
+        if has_precomputed_regions:
+            coords = torch.empty((0, 2), dtype=torch.float32)
+        else:
+            h5_path = osp.join(self.coord_path, sid + '.h5')
+            with h5py.File(h5_path, 'r') as f:
+                coords = torch.from_numpy(f['coords'][:]).float()
+
         t4 = time.perf_counter()
 
-        # 打印单次调用的具体耗时
-        print(f"[Slide {sid}] GetItem 总耗时: {t4-start_t:.4f}s | "
-              f"Feats: {t2-t1:.4f}s | Coords: {t3-t2:.4f}s | Cluster: {t4-t3:.4f}s")
+        print(
+            f"[Slide {sid}] GetItem total: {t4-start_t:.4f}s | "
+            f"Feats: {t2-t1:.4f}s | "
+            f"Cluster: {t3-t2:.4f}s | "
+            f"Coords: {t4-t3:.4f}s | "
+            f"Use h5 coords: {not has_precomputed_regions}"
+        )
 
         return index_t, feats, label_t, coords, cluster

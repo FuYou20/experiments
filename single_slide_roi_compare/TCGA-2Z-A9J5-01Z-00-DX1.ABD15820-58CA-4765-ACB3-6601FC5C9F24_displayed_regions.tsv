@@ -1,0 +1,3 @@
+region_id	is_seed	weight	patch_count	patch_index_min	patch_index_max	x_min	x_max	y_min	y_max	x_unique	y_unique
+0	1	1.00000000	4058	173	10861	4736.00	87168.00	8192.00	36864.00	162	57
+105	1	1.00000000	951	24	5639	2688.00	38016.00	38400.00	55808.00	70	35

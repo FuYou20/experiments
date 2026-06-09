@@ -1,0 +1,2 @@
+sample_name	split	label	pred	confidence	correct	union_patch_count	union_patch_ratio	seed_indices	seed_scores	roi_patch_counts	roi_patch_ratios	heatmap_path
+TCGA-F9-A7VF-01Z-00-DX1.5EE5DC2E-B20F-4155-837F-B69E05F2BF95	single	-1	1	0.978137		4219.000000	0.328046	3,63	0.003345,0.003316	2886.000000,1333.000000	0.224399,0.103647	/data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/single_slide_roi_compare/TCGA-F9-A7VF-01Z-00-DX1.5EE5DC2E-B20F-4155-837F-B69E05F2BF95_model_roi_heatmap.png

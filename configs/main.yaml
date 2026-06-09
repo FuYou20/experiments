@@ -1,81 +1,106 @@
-# training setting
-cuda_id: 1 # which gpu to use
-loss_function: cross_entropy # the loss function
-result_dir: results # directory to save results when train
-task_num: 0 # task num
-epochs: [12] # the number of train epoch for each dataset
-bp_every_batch: 8 # mini-batch when train
-eval_every_batch: 1 # mini-batch when evaluate
-pooling: max # What pooling is used to get query vector [mean, max]
-only_val_loss: False # Whether to use only the loss metric on the validation set to monitor the learning process, otherwise, use both loss and acc metrics.
-load_best_ckpt: True # if load best model weight checkpoint after train one task
+# Runtime
+cuda_id: 3
+result_dir: results
+loss_function: cross_entropy
+epochs: [12]
+bp_every_batch: 1
+eval_every_batch: 1
+only_val_loss: False
+load_best_ckpt: True
+max_norm: 1
 
-check_forgetting_process: False # if check forgetting process
-check_key_matching: False # if check key matching frequency
-print_mb_key_matching: False # if print mini-batch key matching frequency
-check_feature: True # if check the feature distribution of image and text
-current_epoch: 0 # if check the performance of each epoch during training (note: set eval_every_batch to 1 when current_epoch_check is True)
-# dataset
-dataset_names: [tcga_lung] # forward-order: lung (NSCLC) -> brca (BRCA) -> rcc (RCC) -> esca (ESCA)
-dataset_label_shift: [0] # The initial labels of the two subtypes of each dataset are 0 and 1.
-dataset_subtype_num: [2] # Number of subtypes in each dataset
-dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset # the root directory of dataset
-path_split: /{}/datasplit/fold_{}.npz # the path of data split
+# Dataset
+dataset_names: [tcga_rcc]
+dataset_label_shift: [0]
+dataset_subtype_num: [3]
+dataset_root_dir: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset
+path_split: /{}/datasplit/fold_{}.npz
+path_feat: /{}/tiles-20x-s512_{}/feats-CONCH/pt_files
+path_table: /{}/table/{}_path_subtype_x10_processed.csv
+path_coords: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-20x-s512_CONCH/patches
+path_culster: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_rcc/tiles-20x-s512_CONCH/cluster_results/leiden_graph_v2
+class_ensemble_path: class_ensemble/class_ensemble.json
+feat_format: pt
+batch_size: 1
+num_workers: 0
+total_fold: 10
 
-path_feat: /{}/tiles-10x-s256_{}/feats-CONCH/pt_files # the dir path of feat
-path_table: /{}/table/{}_path_subtype_x10_processed1.csv # the path of table
-path_coords: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_lung/tiles-10x-s256_CONCH/patches
-path_culster: /data1/chengyinguo/experiments/250923_QPMIL-VL/250923_QPMIL-VL/QPMIL-VL/dataset/can_dataset/tcga_lung/tiles-10x-s256_CONCH/cluster_results/standard_leiden
-class_ensemble_path: class_ensemble/class_ensemble.json # the path of class ensemble (adapted from CONCH: https://github.com/mahmoodlab/CONCH)
-feat_format: pt # instance features format
-batch_size: 1 # Can only be 1.
-num_workers: 0 # set 0 for debug, default: 4
-total_fold: 10 # total fold number
+# Base model
+base_model_arch: CONCH
+conch_ckpt_path: /data1/chengyinguo/pre_models/CONCH/pytorch_model.bin
+conch_path_feat: CONCH
+csm_logit_scale: 100
+alpha: 0.5
 
+# ROI graph model
+prototype_num: 8
+prototype_attention_temperature: 0.3
+prototype_seed_size_prior_power: 0.6
+prototype_seed_min_region_patches: 30
+prototype_seed_top_region_ratio: 0.9
+roi_seed_top_k: 16
+roi_grow_steps: 0
+roi_grow_temperature: 1.2
+roi_frontier_threshold: 0.7
+roi_max_frontier_size: 512
+roi_force_active_top_k: 0
+roi_stop_when_no_new_active: True
+roi_fusion_use_seed_score: True
+roi_fusion_temperature: 0.7
+roi_growth_hidden_dim: 512
+roi_growth_dropout: 0.1
 
-# model
-base_model_arch: CONCH # base model's architecture [CONCH, ]
-csm_logit_scale: 100 # Cosine similarity matrix logit scale (set default in TOP: https://github.com/miccaiif/TOP)
-alpha: 0.5 # the amplitude factor of tunable vector (set default in TaskRes: https://github.com/geekyutao/TaskRes)
-lambda: 0.1 # the weight of matching loss (set default value)
-beta: 0.2 # the weight of class similarity loss (set default value)
-gamma: 0.2 # the weight of distillation loss (set default value)
-max_norm: 1 # gradient norm (if None, no clipping)
+# Regularization
+lambda_proto_sep: 0.05
+lambda_class_sep: 0.05
+lambda_roi_size: 0.05
+lambda_roi_overlap: 0.05
+roi_size_target: 0.08
 
-# CONCH
-conch_ckpt_path: /data1/chengyinguo/pre_models/CONCH/pytorch_model.bin  # path of model weight
-conch_path_feat: CONCH # to fill the path of feat
+# Optimizer
+opt_name: adam
+adam_lr: 0.001
+adam_eps: 0.00000001
+adam_weight_decay: 0.0005
 
-# prototype pool (key, prompt) (***Validation set hyperparameter tuning***)
-pool_size: 5 # M: size of prototype pool
-prompt_length: 18 # L_P: length of each prompt
-match_size: 4 # N: size of matching keys
+# LR scheduler
+lrs_name: ReduceLROnPlateau
+lrs_factor: 0.5
+lrs_patience: [3]
+lrs_threshold: 0.0001
+lrs_mode: min
+lrs_threshold_mode: rel
+lrs_verbose: True
 
-# optimizer
-opt_name: adam # use which optimizer to train the network
+# Early stopping
+es_patience: [8]
+es_warmup: 0
+es_threshold: 0.0001
+es_verbose: True
 
-adam_lr: 0.001 # adam learning rate
-adam_eps: 0.00000001 # adam eps
-adam_weight_decay: 0.0005 # adam weight decay  权重衰减系数，也就是 L2 正则化的强度
+# Evaluator
+b_metrics_list: [auc, loss, acc, acc_best, acc@mid, recall, precision, f1_score, f1_score@mid, ece, mce]
+m_metrics_list: [loss, acc, macro_f1_score, micro_f1_score]
+eval_template_path: eval_template/forward-order.xlsx
 
-# lr_scheduler
-lrs_name: ReduceLROnPlateau # the name of lr scheduler
-lrs_factor: 0.5 # the factor of lr scheduler
-lrs_patience: [3] # the patience of lr scheduler
-lrs_threshold: 0.0001 # the threshold of lr scheduler
-lrs_warmup: 0 # the warm up of lr scheduler (note: Let the new task learn the right key)
-lrs_mode: min # the mode of lr scheduler
-lrs_threshold_mode: rel # the threshold mode of lr scheduler
-lrs_verbose: True # the verbose of lr scheduler
+# Logging and debug
+wandb_project: ROI-Graph-MIL
+wandb_run_name: tcga_rcc_graph_v2
+wandb_mode: online
+wandb_record_prefix: train
+wandb_log_every_n: 50
+seed_start: 1
+num_seeds: 10
+enable_batch_curve_plot: True
+batch_curve_max_epochs: 12
+enable_roi_debug_logging: True
+enable_roi_seed_plot: True
+roi_seed_plot_samples_per_epoch: 10
+roi_plot_mask_threshold: 0.35
+roi_plot_min_regions: 5
+enable_high_loss_logging: True
+high_loss_threshold: 2.0
+high_loss_print_limit_per_epoch: 10
+enable_timing_profile: False
+enable_attention_plot: False
 
-# early_stop
-es_patience: [8] # Early stopping patience
-es_warmup: 0 # Early stopping warm up (note: Let the new task learn the right key)
-es_threshold: 0.0001 # Early stopping threshold
-es_verbose: True # Early stopping verbose
-
-
-# evaluator
-b_metrics_list: [auc, loss, acc, acc_best, acc@mid, recall, precision, f1_score, f1_score@mid, ece, mce] # metrics that need to be reported when doing binary classification
-m_metrics_list: [loss, acc, macro_f1_score, micro_f1_score] # metrics that need to be reported when doing multi-classification (note: can't calculate auc: ValueError: Number of classes in y_true not equal to the number of columns in 'y_score')
-eval_template_path: eval_template/forward-order.xlsx # the path of evaluate template
